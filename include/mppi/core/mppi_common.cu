@@ -479,7 +479,7 @@ __global__ void __launch_bounds__(256, 3)
                               const int num_timesteps, const int num_rollouts, float lambda, float alpha,
                               const float* __restrict__ y_d, float* __restrict__ step_cost_d,
                               int* __restrict__ step_status_d, float* __restrict__ terminal_cost_d,
-                              const int t_begin, const int t_len)
+                              const int t_begin, const int t_len, const bool dense_terminal)
 {
   constexpr int W = COMPACT == 0 ? COST_T::OUTPUT_DIM : CompactCostOutputs<COST_T>::words(COMPACT);
   const int size_of_theta_c_bytes = calcClassSharedMemSize(costs, blockDim);
@@ -491,10 +491,16 @@ __global__ void __launch_bounds__(256, 3)
   float* theta_c = (float*)&crash_status_shared[math::nearest_multiple_4(blockDim.x)];
   float* theta_d = &theta_c[size_of_theta_c_bytes / sizeof(float)];
 
+  // dense_terminal (last chunk only): num_rollouts extra threads after the (rollout, t) ones each
+  // evaluate one rollout's terminal cost, so it no longer diverges the warps of the last time steps.
   const long long local = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const bool active = local < static_cast<long long>(num_rollouts) * t_len;
-  const int rollout = active ? static_cast<int>(local / t_len) : 0;
-  const int t = active ? t_begin + static_cast<int>(local % t_len) : 0;
+  const long long step_threads = static_cast<long long>(num_rollouts) * t_len;
+  const bool terminal_pass = dense_terminal && t_begin + t_len == num_timesteps;
+  const bool terminal_thread = terminal_pass && local >= step_threads && local < step_threads + num_rollouts;
+  const bool active = local < step_threads || terminal_thread;
+  const int rollout =
+      !active ? 0 : terminal_thread ? static_cast<int>(local - step_threads) : static_cast<int>(local / t_len);
+  const int t = !active ? 0 : terminal_thread ? num_timesteps - 1 : t_begin + static_cast<int>(local % t_len);
   const long long idx = static_cast<long long>(rollout) * num_timesteps + t;
   float stored[W];
   if (active)
@@ -528,17 +534,24 @@ __global__ void __launch_bounds__(256, 3)
     {
       CompactCostOutputs<COST_T>::template expand<COMPACT>(stored, y);
     }
-    sampling->readControlSample(rollout, t, 0, u, theta_d, 1, 0, y);
+    if (!terminal_thread)
+    {
+      sampling->readControlSample(rollout, t, 0, u, theta_d, 1, 0, y);
+    }
   }
   __syncthreads();
-  if (active)
+  if (terminal_thread)
+  {
+    terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
+  }
+  else if (active)
   {
     float running_cost = 0.0f;
     running_cost += detail::computeRunningCost(costs, y, u, t, theta_c, crash_status, ReadOnlyCost{}) +
                     sampling->computeLikelihoodRatioCost(u, theta_d, rollout, t, 0, lambda, alpha);
     step_cost_d[idx] = running_cost;
     step_status_d[idx] = crash_status[0];
-    if (t == num_timesteps - 1)
+    if (!terminal_pass && t == num_timesteps - 1)
     {
       terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
     }
@@ -2396,12 +2409,14 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
             HANDLE_ERROR(cudaGetLastError());
             HANDLE_ERROR(cudaEventRecord(chunk_events[k], dyn_stream));
             HANDLE_ERROR(cudaStreamWaitEvent(stream, chunk_events[k], 0));
-            const long long pairs = static_cast<long long>(num_rollouts) * (t1 - t0);
+            const bool dense_terminal = (gpuOptFlags() & kDenseTerminalCost) != 0;
+            const long long pairs = static_cast<long long>(num_rollouts) * (t1 - t0) +
+                                    (dense_terminal && t1 == num_timesteps ? num_rollouts : 0);
             dim3 chunk_grid(static_cast<unsigned>((pairs + flat_block.x - 1) / flat_block.x), 1, 1);
             kernel<<<chunk_grid, flat_block, flat_shared, stream>>>(costs->cost_d_, sampling->sampling_d_, dt,
                                                                    num_timesteps, num_rollouts, lambda, alpha, y_d,
                                                                    step_cost_d, step_status_d, terminal_cost_d, t0,
-                                                                   t1 - t0);
+                                                                   t1 - t0, dense_terminal);
             HANDLE_ERROR(cudaGetLastError());
           }
           launchFlatReduce(num_timesteps, num_rollouts, step_cost_d, step_status_d, terminal_cost_d,

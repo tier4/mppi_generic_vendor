@@ -40,12 +40,15 @@ enum GpuOptimization : unsigned
   /// Dynamics in time chunks on a high-priority stream, overlapping the cost of the previous chunk.
   /// Needs kFlatCost, kRegisterDynamics and a compact output mode.
   kTimePipeline = 4096U,
+  /// With kTimePipeline: the last chunk's terminal costs on num_rollouts extra threads instead of on
+  /// each rollout's last-step thread, so they no longer diverge the warps of the last time steps.
+  kDenseTerminalCost = 16384U,
 };
 
 /// The bitwise-identical set: everything above but the model bits and kCompactOutputsRounded.
 constexpr unsigned kExactGpuOptimizations = kRegisterDynamics | kCoalescedNoise | kFlatCost | kFusedNoiseControls |
                                             kStagedMinMaxWeight | kPerRolloutCostReduce | kCompactOutputsExact |
-                                            kTimePipeline;
+                                            kTimePipeline | kDenseTerminalCost;
 
 namespace detail
 {
