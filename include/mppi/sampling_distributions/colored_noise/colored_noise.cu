@@ -9,49 +9,138 @@
 #include <mppi/utils/cuda_math_utils.cuh>
 #include <mppi/utils/math_utils.h>
 
+#include <mppi/core/gpu_optimizations.cuh>
+
+// LINEAR (kCoalescedNoise): a 1-D grid-stride loop, one thread per element, consecutive threads on
+// consecutive addresses of the [trajectory][control][frequency|time] input layout. Each element is
+// computed by the same code as with the original 3-D grid, so the results are bitwise identical.
+__device__ void configureFrequencyNoiseElement(cufftComplex* noise, const float* variance, int sample_index,
+                                               int freq_index, int control_index, int control_dim, int num_freq)
+{
+  int noise_index = (sample_index * control_dim + control_index) * num_freq + freq_index;
+  int variance_index = control_index * num_freq + freq_index;
+  noise[noise_index].x *= variance[variance_index];
+  if (freq_index == 0)
+  {
+    noise[noise_index].y = 0;
+  }
+  else if (num_freq % 2 == 1 && freq_index == num_freq - 1)
+  {
+    noise[noise_index].y = 0;
+  }
+  else
+  {
+    noise[noise_index].y *= variance[variance_index];
+  }
+}
+
+template <bool LINEAR>
 __global__ void configureFrequencyNoise(cufftComplex* noise, float* variance, int num_samples, int control_dim,
                                         int num_freq)
 {
+  if constexpr (LINEAR)
+  {
+    const int total = num_samples * control_dim * num_freq;
+    for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x)
+    {
+      configureFrequencyNoiseElement(noise, variance, i / (control_dim * num_freq), i % num_freq,
+                                     (i / num_freq) % control_dim, control_dim, num_freq);
+    }
+    return;
+  }
   int sample_index = blockDim.x * blockIdx.x + threadIdx.x;
   int freq_index = blockDim.y * blockIdx.y + threadIdx.y;
   int control_index = blockDim.z * blockIdx.z + threadIdx.z;
 
   if (sample_index < num_samples && freq_index < num_freq && control_index < control_dim)
   {
-    int noise_index = (sample_index * control_dim + control_index) * num_freq + freq_index;
-    int variance_index = control_index * num_freq + freq_index;
-    noise[noise_index].x *= variance[variance_index];
-    if (freq_index == 0)
-    {
-      noise[noise_index].y = 0;
-    }
-    else if (num_freq % 2 == 1 && freq_index == num_freq - 1)
-    {
-      noise[noise_index].y = 0;
-    }
-    else
-    {
-      noise[noise_index].y *= variance[variance_index];
-    }
+    configureFrequencyNoiseElement(noise, variance, sample_index, freq_index, control_index, control_dim, num_freq);
   }
 }
 
+__device__ void rearrangeNoiseElement(const float* input, float* output, const float* variance, int sample_index,
+                                      int time_index, int control_index, int num_timesteps, int control_dim,
+                                      int offset_t, float decay_rate)
+{
+  const float decayed_offset = decay_rate == 0 ? 0 : powf(decay_rate, time_index);
+  // cuFFT does not normalize inverse transforms so a division by the num_timesteps is required
+  output[(sample_index * num_timesteps + time_index) * control_dim + control_index] =
+      (input[(sample_index * control_dim + control_index) * 2 * num_timesteps + time_index] -
+       input[(sample_index * control_dim + control_index) * 2 * num_timesteps + offset_t] * decayed_offset) /
+      (variance[control_index] * 2 * num_timesteps);
+}
+
+template <bool LINEAR>
 __global__ void rearrangeNoise(float* input, float* output, float* variance, int num_trajectories, int num_timesteps,
                                int control_dim, int offset_t, float decay_rate)
 {
+  if constexpr (LINEAR)
+  {
+    // Consecutive threads write consecutive outputs ([trajectory][time][control]).
+    const int total = num_trajectories * num_timesteps * control_dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x)
+    {
+      rearrangeNoiseElement(input, output, variance, i / (num_timesteps * control_dim), (i / control_dim) % num_timesteps,
+                            i % control_dim, num_timesteps, control_dim, offset_t, decay_rate);
+    }
+    return;
+  }
   const int sample_index = blockIdx.x * blockDim.x + threadIdx.x;
   const int time_index = blockIdx.y * blockDim.y + threadIdx.y;
   const int control_index = blockIdx.z * blockDim.z + threadIdx.z;
-  const float decayed_offset = decay_rate == 0 ? 0 : powf(decay_rate, time_index);
   if (sample_index < num_trajectories && time_index < (num_timesteps) && control_index < control_dim)
-  {  // cuFFT does not normalize inverse transforms so a division by the num_timesteps is required
-    output[(sample_index * num_timesteps + time_index) * control_dim + control_index] =
-        (input[(sample_index * control_dim + control_index) * 2 * num_timesteps + time_index] -
-         input[(sample_index * control_dim + control_index) * 2 * num_timesteps + offset_t] * decayed_offset) /
-        (variance[control_index] * 2 * num_timesteps);
-    // printf("ROLLOUT %d CONTROL %d TIME %d: in %f out: %f\n", sample_index, control_index, time_index,
-    //     input[(sample_index * control_dim + control_index) * num_timesteps + time_index],
-    //     output[(sample_index * num_timesteps + time_index) * control_dim + control_index]);
+  {
+    rearrangeNoiseElement(input, output, variance, sample_index, time_index, control_index, num_timesteps,
+                          control_dim, offset_t, decay_rate);
+  }
+}
+
+// rearrangeNoise + setGaussianControls fused for two controls and one distribution with a
+// time-invariant std dev (kFusedNoiseControls): each thread computes the rearranged noise of one
+// (rollout, timestep) exactly as rearrangeNoise does and then applies setGaussianControls' rule
+// with the same float2 expressions, without the intermediate pass through control_samples_d.
+__global__ void rearrangeAndSetControls2(const float* __restrict__ input, const float* __restrict__ variance,
+                                         const float* __restrict__ mean_d, const float* __restrict__ std_dev_d,
+                                         float* __restrict__ control_samples_d, int num_rollouts,
+                                         int num_timesteps, int offset_t, float decay_rate,
+                                         int optimization_stride, float std_dev_decay, float pure_noise_percentage)
+{
+  constexpr int control_dim = 2;
+  const long long total = static_cast<long long>(num_rollouts) * num_timesteps;
+  for (long long index = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; index < total;
+       index += static_cast<long long>(gridDim.x) * blockDim.x)
+  {
+    const int time_index = static_cast<int>(index % num_timesteps);
+    const int trajectory_index = static_cast<int>(index / num_timesteps);
+    const float decayed_offset = decay_rate == 0 ? 0 : powf(decay_rate, time_index);
+    float noise[control_dim];
+#pragma unroll
+    for (int c = 0; c < control_dim; ++c)
+    {
+      const long long base = (static_cast<long long>(trajectory_index) * control_dim + c) * 2 * num_timesteps;
+      // Explicit rounding, as the compiler contracts the original kernels (an FMA in each): left to
+      // itself, it contracts this fused kernel differently, which breaks bit equality.
+      const float scale = __fmul_rn(__fmul_rn(variance[c], 2.0f), static_cast<float>(num_timesteps));
+      const float numerator = __fmaf_rn(-input[base + offset_t], decayed_offset, input[base + time_index]);
+      noise[c] = __fdiv_rn(numerator, scale);
+    }
+    float2 sample = make_float2(noise[0], noise[1]);
+    const float2 mean = reinterpret_cast<const float2*>(mean_d)[time_index];
+    const float2 std_dev_d2 = reinterpret_cast<const float2*>(std_dev_d)[0];
+    const float2 std_dev = make_float2(__fmul_rn(std_dev_decay, std_dev_d2.x), __fmul_rn(std_dev_decay, std_dev_d2.y));
+    if (trajectory_index == 0 || time_index < optimization_stride)
+    {
+      sample = mean;
+    }
+    else if (trajectory_index >= (1.0f - pure_noise_percentage) * num_rollouts)
+    {
+      sample = make_float2(__fmul_rn(std_dev.x, sample.x), __fmul_rn(std_dev.y, sample.y));
+    }
+    else
+    {
+      sample = make_float2(__fmaf_rn(std_dev.x, sample.x, mean.x), __fmaf_rn(std_dev.y, sample.y, mean.y));
+    }
+    reinterpret_cast<float2*>(control_samples_d)[index] = sample;
   }
 }
 
@@ -386,8 +475,18 @@ __host__ void COLORED_NOISE::generateSamples(const int& optimization_stride, con
   const int control_grid_z = mppi::math::int_ceil(local_control_dim, BLOCKSIZE_Z);
   dim3 grid(num_trajectories_grid_x, variance_grid_y, control_grid_z);
   dim3 block(BLOCKSIZE_X, BLOCKSIZE_Y, BLOCKSIZE_Z);
-  configureFrequencyNoise<<<grid, block, 0, this->stream_>>>(samples_in_freq_complex_d_, freq_coeffs_d_,
-                                                             num_trajectories, this->CONTROL_DIM, freq_size);
+  const unsigned optimizations = mppi::kernels::gpuOptimizations();
+  if ((optimizations & mppi::kernels::kCoalescedNoise) != 0)
+  {
+    const int total = num_trajectories * this->CONTROL_DIM * freq_size;
+    configureFrequencyNoise<true><<<(total + 255) / 256, 256, 0, this->stream_>>>(
+        samples_in_freq_complex_d_, freq_coeffs_d_, num_trajectories, this->CONTROL_DIM, freq_size);
+  }
+  else
+  {
+    configureFrequencyNoise<<<grid, block, 0, this->stream_>>>(samples_in_freq_complex_d_, freq_coeffs_d_,
+                                                               num_trajectories, this->CONTROL_DIM, freq_size);
+  }
   HANDLE_ERROR(cudaGetLastError());
   // freq_data needs to be batch number of num_timesteps/2 + 1 cuComplex values
   // time_data needs to be batch * num_timesteps floats
@@ -396,9 +495,36 @@ __host__ void COLORED_NOISE::generateSamples(const int& optimization_stride, con
   // Change axes ordering from [trajectories, control, time] to [trajectories, time, control]
   const int reorder_grid_y = mppi::math::int_ceil(this->getNumTimesteps(), BLOCKSIZE_Y);
   dim3 reorder_grid(num_trajectories_grid_x, reorder_grid_y, control_grid_z);
-  rearrangeNoise<<<reorder_grid, block, 0, this->stream_>>>(
-      noise_in_time_d_, this->control_samples_d_, frequency_sigma_d_, num_trajectories, this->getNumTimesteps(),
-      this->CONTROL_DIM, optimization_stride, this->getOffsetDecayRate());
+  if ((optimizations & mppi::kernels::kFusedNoiseControls) != 0 && this->CONTROL_DIM == 2 &&
+      this->getNumDistributions() == 1 && !this->params_.time_specific_std_dev)
+  {
+    const long long total = static_cast<long long>(this->getNumRollouts()) * this->getNumTimesteps();
+    const int grid_size = static_cast<int>((total + 255) / 256);
+    rearrangeAndSetControls2<<<grid_size, 256, 0, this->stream_>>>(
+        noise_in_time_d_, frequency_sigma_d_, this->control_means_d_, this->std_dev_d_, this->control_samples_d_,
+        this->getNumRollouts(), this->getNumTimesteps(), optimization_stride, this->getOffsetDecayRate(),
+        optimization_stride, powf(this->params_.std_dev_decay, iteration_num),
+        this->params_.pure_noise_trajectories_percentage);
+    HANDLE_ERROR(cudaGetLastError());
+    if (synchronize)
+    {
+      HANDLE_ERROR(cudaStreamSynchronize(this->stream_));
+    }
+    return;
+  }
+  if ((optimizations & mppi::kernels::kCoalescedNoise) != 0)
+  {
+    const int total = num_trajectories * this->getNumTimesteps() * this->CONTROL_DIM;
+    rearrangeNoise<true><<<(total + 255) / 256, 256, 0, this->stream_>>>(
+        noise_in_time_d_, this->control_samples_d_, frequency_sigma_d_, num_trajectories, this->getNumTimesteps(),
+        this->CONTROL_DIM, optimization_stride, this->getOffsetDecayRate());
+  }
+  else
+  {
+    rearrangeNoise<<<reorder_grid, block, 0, this->stream_>>>(
+        noise_in_time_d_, this->control_samples_d_, frequency_sigma_d_, num_trajectories, this->getNumTimesteps(),
+        this->CONTROL_DIM, optimization_stride, this->getOffsetDecayRate());
+  }
 
   // Rewrite pure noise into actual control samples
   dim3 control_writing_grid;

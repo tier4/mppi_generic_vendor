@@ -15,9 +15,11 @@
 #include <iostream>
 #include <vector>
 
+template <bool LINEAR = false>
 __global__ void configureFrequencyNoise(cufftComplex* noise, float* variance, int num_samples, int control_dim,
                                         int num_freq);
 
+template <bool LINEAR = false>
 __global__ void rearrangeNoise(float* input, float* output, float* variance, int num_trajectories, int num_timesteps,
                                int control_dim, int offset_t, float decay_rate = 0.0);
 
