@@ -25,11 +25,19 @@ enum GpuOptimization : unsigned
   /// The terminal costs on num_rollouts extra flat cost threads instead of on each rollout's last-step
   /// thread, so they no longer diverge the warps of the last timesteps. Needs kFlatCost.
   kDenseTerminalCost = 1U << 4U,
+  /// CustomRolloutDynamics replaces rolloutDynamicsKernel where the model provides one.
+  kRegisterDynamics = 1U << 5U,
+  /// Dynamics in time chunks on a high-priority stream, overlapping the cost of the previous chunk; the
+  /// dynamics write the cost's CompactCostOutputs. Needs kFlatCost and kRegisterDynamics.
+  kTimePipeline = 1U << 6U,
 };
 
 /// Every fast path (the default).
-constexpr unsigned kAllGpuOptimizations =
-    kCoalescedNoise | kFusedNoiseControls | kStagedMinMaxWeight | kFlatCost | kDenseTerminalCost;
+constexpr unsigned kAllGpuOptimizations = kCoalescedNoise | kFusedNoiseControls | kStagedMinMaxWeight | kFlatCost |
+                                          kDenseTerminalCost | kRegisterDynamics | kTimePipeline;
+
+/// Number of time chunks of kTimePipeline.
+constexpr int kTimePipelineChunks = 4;
 
 namespace detail
 {
