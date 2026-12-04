@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <stdexcept>
+#include <vector>
 #include <mppi/core/mppi_common.cuh>
 #include <curand.h>
 #include <mppi/utils/gpu_err_chk.cuh>
@@ -370,30 +373,31 @@ __global__ void rolloutCostKernel(const COST_T* __restrict__ costs, SAMPLING_T* 
 }
 
 /**
- * Flat cost rollout (kFlatCost): one thread per (rollout, timestep), blockDim.x consecutive pairs per
- * block, so warps are full and no block waits for its slowest timestep. Thread i evaluates rollout
- * i / num_timesteps at timestep i % num_timesteps with exactly what rolloutCostKernel's thread for that
- * timestep evaluates (same cost object, same shared parameter copies, same expressions) and stores the
- * step's running cost and crash flags at rollout * num_timesteps + t. rolloutCostFlatReduceKernel then
- * replays rolloutCostKernel's sum, so trajectory costs and crash status are bitwise identical.
- * Requires one distribution, blockDim.y = 1.
+ * Flat cost rollout (kFlatCost): one thread per (rollout, timestep) of the timesteps
+ * [t_begin, t_begin + t_len) of every rollout (the whole horizon, unless kTimePipeline splits it).
+ * Thread i evaluates rollout i / t_len at timestep t_begin + i % t_len with exactly what
+ * rolloutCostKernel's thread for that timestep evaluates (same cost object, same shared parameter
+ * copies, same expressions) and stores the step's running cost and crash flags at
+ * rollout * num_timesteps + t. rolloutCostFlatReduceKernel then replays rolloutCostKernel's sum, so
+ * trajectory costs and crash status are bitwise identical. Requires one distribution, blockDim.y = 1.
  *
- * dense_terminal (kDenseTerminalCost): num_rollouts extra threads after the step threads each evaluate
- * one rollout's terminal cost, so it no longer diverges the warps of the last timesteps. Each thread
- * loads its outputs before the block copies the cost parameters, so the loads are in flight during the
- * copy. __launch_bounds__ lifts the package-wide --maxrregcount=64 (the cost spilled at 64) to 80
- * registers; shared memory already limits the kernel to six 128-thread blocks per SM, so the extra
- * registers cost no occupancy.
+ * COMPACT: y_d holds the cost's CompactCostOutputs layout instead of the full outputs.
+ * dense_terminal (only in the range that ends at the horizon): num_rollouts extra threads after the
+ * step threads each evaluate one rollout's terminal cost, so it no longer diverges the warps of the
+ * last timesteps. Each thread loads its outputs before the block copies the cost parameters, so the
+ * loads are in flight during the copy. __launch_bounds__ lifts the package-wide --maxrregcount=64
+ * (the cost spilled at 64) to 80 registers; shared memory already limits the kernel to six
+ * 128-thread blocks per SM, so the extra registers cost no occupancy.
  */
-template <class COST_T, class SAMPLING_T>
+template <class COST_T, class SAMPLING_T, bool COMPACT>
 __global__ void __launch_bounds__(256, 3)
     rolloutCostFlatKernel(const COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling, float dt,
                           const int num_timesteps, const int num_rollouts, float lambda, float alpha,
                           const float* __restrict__ y_d, float* __restrict__ step_cost_d,
-                          int* __restrict__ step_status_d, float* __restrict__ terminal_cost_d,
-                          const bool dense_terminal)
+                          int* __restrict__ step_status_d, float* __restrict__ terminal_cost_d, const int t_begin,
+                          const int t_len, const bool dense_terminal)
 {
-  constexpr int W = COST_T::OUTPUT_DIM;
+  constexpr int W = COMPACT ? CompactCostOutputs<COST_T>::kWords : COST_T::OUTPUT_DIM;
   const int size_of_theta_c_bytes = calcClassSharedMemSize(costs, blockDim);
   extern __shared__ float entire_buffer[];
   float* y_shared = entire_buffer;
@@ -404,12 +408,13 @@ __global__ void __launch_bounds__(256, 3)
   float* theta_d = &theta_c[size_of_theta_c_bytes / sizeof(float)];
 
   const long long local = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const long long step_threads = static_cast<long long>(num_rollouts) * num_timesteps;
-  const bool terminal_thread = dense_terminal && local >= step_threads && local < step_threads + num_rollouts;
+  const long long step_threads = static_cast<long long>(num_rollouts) * t_len;
+  const bool terminal_pass = dense_terminal && t_begin + t_len == num_timesteps;
+  const bool terminal_thread = terminal_pass && local >= step_threads && local < step_threads + num_rollouts;
   const bool active = local < step_threads || terminal_thread;
   const int rollout =
-      !active ? 0 : terminal_thread ? static_cast<int>(local - step_threads) : static_cast<int>(local / num_timesteps);
-  const int t = !active ? 0 : terminal_thread ? num_timesteps - 1 : static_cast<int>(local % num_timesteps);
+      !active ? 0 : terminal_thread ? static_cast<int>(local - step_threads) : static_cast<int>(local / t_len);
+  const int t = !active ? 0 : terminal_thread ? num_timesteps - 1 : t_begin + static_cast<int>(local % t_len);
   const long long idx = static_cast<long long>(rollout) * num_timesteps + t;
   float stored[W];
   if (active)
@@ -431,10 +436,17 @@ __global__ void __launch_bounds__(256, 3)
   __syncthreads();
   if (active)
   {
-#pragma unroll
-    for (int k = 0; k < W; ++k)
+    if constexpr (COMPACT)
     {
-      y[k] = stored[k];
+      CompactCostOutputs<COST_T>::expand(stored, y);
+    }
+    else
+    {
+#pragma unroll
+      for (int k = 0; k < W; ++k)
+      {
+        y[k] = stored[k];
+      }
     }
     if (!terminal_thread)
     {
@@ -453,7 +465,7 @@ __global__ void __launch_bounds__(256, 3)
                     sampling->computeLikelihoodRatioCost(u, theta_d, rollout, t, 0, lambda, alpha);
     step_cost_d[idx] = running_cost;
     step_status_d[idx] = crash_status[0];
-    if (!dense_terminal && t == num_timesteps - 1)
+    if (!terminal_pass && t == num_timesteps - 1)
     {
       terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
     }
@@ -495,16 +507,20 @@ __global__ void rolloutCostFlatReduceKernel(const int num_timesteps, const int n
   }
 }
 
-/** Device scratch of the flat cost path; grows on demand. */
+/** Device scratch of the flat cost path and the side stream / events of kTimePipeline; grows on demand. */
 struct FlatCostScratch
 {
   float* step_cost_d = nullptr;
   int* step_status_d = nullptr;
   float* terminal_cost_d = nullptr;
+  float* state_d = nullptr;
   long long steps = 0;
   int rollouts = 0;
+  cudaStream_t dynamics_stream = nullptr;
+  cudaEvent_t start_event = nullptr;
+  std::vector<cudaEvent_t> chunk_events;
 
-  void reserve(int num_rollouts, int num_timesteps)
+  void reserve(int num_rollouts, int num_timesteps, int state_dim, int chunks)
   {
     const long long total = static_cast<long long>(num_rollouts) * num_timesteps;
     if (total > steps || num_rollouts > rollouts)
@@ -515,8 +531,27 @@ struct FlatCostScratch
       HANDLE_ERROR(cudaMalloc(&step_cost_d, sizeof(float) * total));
       HANDLE_ERROR(cudaMalloc(&step_status_d, sizeof(int) * total));
       HANDLE_ERROR(cudaMalloc(&terminal_cost_d, sizeof(float) * num_rollouts));
+      HANDLE_ERROR(cudaFree(state_d));
+      state_d = nullptr;
       steps = total;
       rollouts = num_rollouts;
+    }
+    if (state_dim > 0 && state_d == nullptr)
+    {
+      HANDLE_ERROR(cudaMalloc(&state_d, sizeof(float) * state_dim * rollouts));
+    }
+    if (chunks > 0 && dynamics_stream == nullptr)
+    {
+      int least = 0, greatest = 0;
+      HANDLE_ERROR(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+      HANDLE_ERROR(cudaStreamCreateWithPriority(&dynamics_stream, cudaStreamNonBlocking, greatest));
+      HANDLE_ERROR(cudaEventCreateWithFlags(&start_event, cudaEventDisableTiming));
+    }
+    while (static_cast<int>(chunk_events.size()) < chunks)
+    {
+      cudaEvent_t event;
+      HANDLE_ERROR(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+      chunk_events.push_back(event);
     }
   }
 };
@@ -1867,12 +1902,32 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
               << ") must be greater than or equal to cost block size x (" << dimCostBlock.x << ")" << std::endl;
     throw std::invalid_argument("Invalid MPPI rollout launch dimensions");
   }
+  using CustomDynamics = CustomRolloutDynamics<DYN_T, SAMPLING_T>;
   const unsigned optimizations = gpuOptimizations();
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
   const bool flat_cost = (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
                          sampling->getNumDistributions() == 1 &&
                          dimCostBlock.x == static_cast<unsigned>(num_timesteps);
+  // kTimePipeline: the custom dynamics run in time chunks on a high-priority side stream and write the
+  // cost's compact outputs; the cost of chunk k (launch stream) overlaps the dynamics of chunk k + 1.
+  constexpr bool can_pipeline = CustomDynamics::available && CompactCostOutputs<COST_T>::kWords > 0;
+  const bool time_pipelined = can_pipeline && flat_cost && (optimizations & kTimePipeline) != 0 &&
+                              (optimizations & kRegisterDynamics) != 0;
   const auto launch_dynamics = [&]() {
+    if (time_pipelined)
+    {
+      return;  // launched per chunk by launch_cost
+    }
+    if constexpr (CustomDynamics::available)
+    {
+      if ((optimizations & kRegisterDynamics) != 0 &&
+          CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, 0, num_timesteps, init_x_d,
+                                 nullptr, y_d, false, stream))
+      {
+        HANDLE_ERROR(cudaGetLastError());
+        return;
+      }
+    }
     // Round up to cover a partial final X tile; the kernel masks its global accesses.
     const int gridsize_x = math::int_ceil(num_rollouts, dimDynBlock.x);
     dim3 dimGrid(gridsize_x, 1, 1);
@@ -1897,22 +1952,52 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   const auto launch_cost = [&]() {
     if (flat_cost)
     {
-      // Static, so it is shared by every controller of these template arguments: only one may launch at
-      // a time (true for the planner's single optimizer).
+      // Scratch, side stream and events of the fast paths. Static, so it is shared by every controller of
+      // these template arguments: only one may launch at a time (true for the planner's single optimizer).
       static FlatCostScratch scratch;
-      scratch.reserve(num_rollouts, num_timesteps);
+      scratch.reserve(num_rollouts, num_timesteps, time_pipelined ? DYN_T::STATE_DIM : 0,
+                      time_pipelined ? kTimePipelineChunks : 0);
       const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
-      dim3 block(128, 1, 1);
-      const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
-      const long long threads =
-          static_cast<long long>(num_rollouts) * num_timesteps + (dense_terminal ? num_rollouts : 0);
-      HANDLE_ERROR(cudaFuncSetAttribute(rolloutCostFlatKernel<COST_T, SAMPLING_T>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
-      rolloutCostFlatKernel<COST_T, SAMPLING_T>
-          <<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
-              costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
-              scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, dense_terminal);
-      HANDLE_ERROR(cudaGetLastError());
+      const auto launch_flat = [&](auto kernel, int t_begin, int t_end) {
+        dim3 block(128, 1, 1);
+        const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
+        const long long threads = static_cast<long long>(num_rollouts) * (t_end - t_begin) +
+                                  (dense_terminal && t_end == num_timesteps ? num_rollouts : 0);
+        HANDLE_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+        kernel<<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
+            costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
+            scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, t_begin, t_end - t_begin,
+            dense_terminal);
+        HANDLE_ERROR(cudaGetLastError());
+      };
+      if (!time_pipelined)
+      {
+        launch_flat(rolloutCostFlatKernel<COST_T, SAMPLING_T, false>, 0, num_timesteps);
+      }
+      if constexpr (can_pipeline)
+      {
+        if (time_pipelined)
+        {
+          // Chunk lengths are multiples of 4 (the custom dynamics' store granularity).
+          const int chunks = kTimePipelineChunks;
+          const int len = ((num_timesteps + chunks - 1) / chunks + 3) / 4 * 4;
+          HANDLE_ERROR(cudaEventRecord(scratch.start_event, stream));
+          HANDLE_ERROR(cudaStreamWaitEvent(scratch.dynamics_stream, scratch.start_event, 0));
+          for (int t0 = 0, k = 0; t0 < num_timesteps; t0 += len, ++k)
+          {
+            const int t1 = std::min(num_timesteps, t0 + len);
+            if (!CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, t0, t1, init_x_d,
+                                        scratch.state_d, y_d, true, scratch.dynamics_stream))
+            {
+              throw std::runtime_error("kTimePipeline: the custom dynamics refused a time chunk");
+            }
+            HANDLE_ERROR(cudaGetLastError());
+            HANDLE_ERROR(cudaEventRecord(scratch.chunk_events[k], scratch.dynamics_stream));
+            HANDLE_ERROR(cudaStreamWaitEvent(stream, scratch.chunk_events[k], 0));
+            launch_flat(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, t0, t1);
+          }
+        }
+      }
       rolloutCostFlatReduceKernel<<<num_rollouts, num_timesteps, sizeof(float) * num_timesteps, stream>>>(
           num_timesteps, num_rollouts, scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d,
           trajectory_costs, rollout_crash_status_d);
