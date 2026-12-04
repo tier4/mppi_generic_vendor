@@ -15,6 +15,7 @@
 #include <iostream>
 #include <vector>
 
+template <bool LINEAR = false>
 __global__ void configureFrequencyNoise(cufftComplex* noise, float* variance, int num_samples, int control_dim,
                                         int num_freq);
 
