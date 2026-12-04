@@ -369,6 +369,158 @@ __global__ void rolloutCostKernel(const COST_T* __restrict__ costs, SAMPLING_T* 
   }
 }
 
+/**
+ * Flat cost rollout (kFlatCost): one thread per (rollout, timestep), blockDim.x consecutive pairs per
+ * block, so warps are full and no block waits for its slowest timestep. Thread i evaluates rollout
+ * i / num_timesteps at timestep i % num_timesteps with exactly what rolloutCostKernel's thread for that
+ * timestep evaluates (same cost object, same shared parameter copies, same expressions) and stores the
+ * step's running cost and crash flags at rollout * num_timesteps + t. rolloutCostFlatReduceKernel then
+ * replays rolloutCostKernel's sum, so trajectory costs and crash status are bitwise identical.
+ * Requires one distribution, blockDim.y = 1.
+ *
+ * dense_terminal (kDenseTerminalCost): num_rollouts extra threads after the step threads each evaluate
+ * one rollout's terminal cost, so it no longer diverges the warps of the last timesteps. Each thread
+ * loads its outputs before the block copies the cost parameters, so the loads are in flight during the
+ * copy. __launch_bounds__ lifts the package-wide --maxrregcount=64 (the cost spilled at 64) to 80
+ * registers; shared memory already limits the kernel to six 128-thread blocks per SM, so the extra
+ * registers cost no occupancy.
+ */
+template <class COST_T, class SAMPLING_T>
+__global__ void __launch_bounds__(256, 3)
+    rolloutCostFlatKernel(const COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling, float dt,
+                          const int num_timesteps, const int num_rollouts, float lambda, float alpha,
+                          const float* __restrict__ y_d, float* __restrict__ step_cost_d,
+                          int* __restrict__ step_status_d, float* __restrict__ terminal_cost_d,
+                          const bool dense_terminal)
+{
+  constexpr int W = COST_T::OUTPUT_DIM;
+  const int size_of_theta_c_bytes = calcClassSharedMemSize(costs, blockDim);
+  extern __shared__ float entire_buffer[];
+  float* y_shared = entire_buffer;
+  float* u_shared = &y_shared[math::nearest_multiple_4(blockDim.x * COST_T::OUTPUT_DIM)];
+  float* running_cost_shared = &u_shared[math::nearest_multiple_4(blockDim.x * COST_T::CONTROL_DIM)];
+  int* crash_status_shared = (int*)&running_cost_shared[math::nearest_multiple_4(blockDim.x)];
+  float* theta_c = (float*)&crash_status_shared[math::nearest_multiple_4(blockDim.x)];
+  float* theta_d = &theta_c[size_of_theta_c_bytes / sizeof(float)];
+
+  const long long local = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long step_threads = static_cast<long long>(num_rollouts) * num_timesteps;
+  const bool terminal_thread = dense_terminal && local >= step_threads && local < step_threads + num_rollouts;
+  const bool active = local < step_threads || terminal_thread;
+  const int rollout =
+      !active ? 0 : terminal_thread ? static_cast<int>(local - step_threads) : static_cast<int>(local / num_timesteps);
+  const int t = !active ? 0 : terminal_thread ? num_timesteps - 1 : static_cast<int>(local % num_timesteps);
+  const long long idx = static_cast<long long>(rollout) * num_timesteps + t;
+  float stored[W];
+  if (active)
+  {
+#pragma unroll
+    for (int k = 0; k < W; ++k)
+    {
+      stored[k] = y_d[idx * W + k];
+    }
+  }
+  float* y = &y_shared[threadIdx.x * COST_T::OUTPUT_DIM];
+  float* u = &u_shared[threadIdx.x * COST_T::CONTROL_DIM];
+  int* crash_status = &crash_status_shared[threadIdx.x];
+  crash_status[0] = 0;
+
+  using ReadOnlyCost = std::integral_constant<bool, COST_T::COST_OBJECT_READ_ONLY>;
+  detail::initializeCostObject(costs, y, u, theta_c, dt, ReadOnlyCost{});
+  sampling->initializeDistributions(y, 0.0f, dt, theta_d);
+  __syncthreads();
+  if (active)
+  {
+#pragma unroll
+    for (int k = 0; k < W; ++k)
+    {
+      y[k] = stored[k];
+    }
+    if (!terminal_thread)
+    {
+      sampling->readControlSample(rollout, t, 0, u, theta_d, 1, 0, y);
+    }
+  }
+  __syncthreads();
+  if (terminal_thread)
+  {
+    terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
+  }
+  else if (active)
+  {
+    float running_cost = 0.0f;
+    running_cost += detail::computeRunningCost(costs, y, u, t, theta_c, crash_status, ReadOnlyCost{}) +
+                    sampling->computeLikelihoodRatioCost(u, theta_d, rollout, t, 0, lambda, alpha);
+    step_cost_d[idx] = running_cost;
+    step_status_d[idx] = crash_status[0];
+    if (!dense_terminal && t == num_timesteps - 1)
+    {
+      terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
+    }
+  }
+}
+
+/**
+ * Sums each rollout's step costs of rolloutCostFlatKernel with costArrayReduction (one block of
+ * num_timesteps threads per rollout: the tree and order of rolloutCostKernel), merges its crash flags
+ * in timestep order and saves its trajectory cost as computeAndSaveCost does.
+ */
+__global__ void rolloutCostFlatReduceKernel(const int num_timesteps, const int num_rollouts,
+                                            const float* __restrict__ step_cost_d,
+                                            const int* __restrict__ step_status_d,
+                                            const float* __restrict__ terminal_cost_d,
+                                            float* __restrict__ trajectory_costs_d,
+                                            int* __restrict__ rollout_crash_status_d)
+{
+  extern __shared__ float running_cost[];
+  const int rollout = blockIdx.x;
+  const long long base = static_cast<long long>(rollout) * num_timesteps;
+  running_cost[threadIdx.x] = step_cost_d[base + threadIdx.x];
+  __syncthreads();
+  costArrayReduction(running_cost, blockDim.x, threadIdx.x, blockDim.x, threadIdx.x == blockDim.x - 1);
+  __syncthreads();
+  if (threadIdx.x != 0)
+  {
+    return;
+  }
+  int rollout_crashed = 0;
+  for (int t = 0; t < num_timesteps; ++t)
+  {
+    rollout_crashed = mppi::safety::merge(rollout_crashed, step_status_d[base + t]);
+  }
+  trajectory_costs_d[rollout] = running_cost[0] / (num_timesteps) + terminal_cost_d[rollout] / (num_timesteps);
+  if (rollout_crash_status_d != nullptr)
+  {
+    rollout_crash_status_d[rollout] = rollout_crashed;
+  }
+}
+
+/** Device scratch of the flat cost path; grows on demand. */
+struct FlatCostScratch
+{
+  float* step_cost_d = nullptr;
+  int* step_status_d = nullptr;
+  float* terminal_cost_d = nullptr;
+  long long steps = 0;
+  int rollouts = 0;
+
+  void reserve(int num_rollouts, int num_timesteps)
+  {
+    const long long total = static_cast<long long>(num_rollouts) * num_timesteps;
+    if (total > steps || num_rollouts > rollouts)
+    {
+      HANDLE_ERROR(cudaFree(step_cost_d));
+      HANDLE_ERROR(cudaFree(step_status_d));
+      HANDLE_ERROR(cudaFree(terminal_cost_d));
+      HANDLE_ERROR(cudaMalloc(&step_cost_d, sizeof(float) * total));
+      HANDLE_ERROR(cudaMalloc(&step_status_d, sizeof(int) * total));
+      HANDLE_ERROR(cudaMalloc(&terminal_cost_d, sizeof(float) * num_rollouts));
+      steps = total;
+      rollouts = num_rollouts;
+    }
+  }
+};
+
 template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT>
 __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restrict__ sampling, float dt,
                                       const int num_timesteps, const int num_rollouts,
@@ -1716,6 +1868,11 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
               << ") must be greater than or equal to cost block size x (" << dimCostBlock.x << ")" << std::endl;
     throw std::invalid_argument("Invalid MPPI rollout launch dimensions");
   }
+  const unsigned optimizations = gpuOptimizations();
+  // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
+  const bool flat_cost = (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
+                         sampling->getNumDistributions() == 1 &&
+                         dimCostBlock.x == static_cast<unsigned>(num_timesteps);
   const auto launch_dynamics = [&]() {
     // Round up to cover a partial final X tile; the kernel masks its global accesses.
     const int gridsize_x = math::int_ceil(num_rollouts, dimDynBlock.x);
@@ -1739,6 +1896,30 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
     HANDLE_ERROR(cudaGetLastError());
   };
   const auto launch_cost = [&]() {
+    if (flat_cost)
+    {
+      // Static, so it is shared by every controller of these template arguments: only one may launch at
+      // a time (true for the planner's single optimizer).
+      static FlatCostScratch scratch;
+      scratch.reserve(num_rollouts, num_timesteps);
+      const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
+      dim3 block(128, 1, 1);
+      const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
+      const long long threads =
+          static_cast<long long>(num_rollouts) * num_timesteps + (dense_terminal ? num_rollouts : 0);
+      HANDLE_ERROR(cudaFuncSetAttribute(rolloutCostFlatKernel<COST_T, SAMPLING_T>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+      rolloutCostFlatKernel<COST_T, SAMPLING_T>
+          <<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
+              costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
+              scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, dense_terminal);
+      HANDLE_ERROR(cudaGetLastError());
+      rolloutCostFlatReduceKernel<<<num_rollouts, num_timesteps, sizeof(float) * num_timesteps, stream>>>(
+          num_timesteps, num_rollouts, scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d,
+          trajectory_costs, rollout_crash_status_d);
+      HANDLE_ERROR(cudaGetLastError());
+      return;
+    }
     dim3 dimCostGrid(num_rollouts, 1, 1);
     unsigned cost_shared_size = calcRolloutCostKernelSharedMemSize(costs, sampling, dimCostBlock);
     rolloutCostKernel<COST_T, SAMPLING_T, COALESCE><<<dimCostGrid, dimCostBlock, cost_shared_size, stream>>>(
