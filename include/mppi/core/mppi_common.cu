@@ -1124,80 +1124,75 @@ __device__ __host__ inline void normExpTransform(int num_rollouts, float* __rest
  * Normalize finite, safe costs using an exact nearest-rank percentile. Four radix passes select
  * an actual float value, so arbitrarily large finite outliers cannot set the histogram resolution.
  * Unsafe/nonfinite samples always receive zero weight; an empty eligible set remains all-zero.
+ *
+ * Order-dependent float accumulations (raw cost sums, weight sums) are done by the first
+ * `logical_threads` threads over rollouts i, i + logical_threads, ... and then a tree; integer counts,
+ * min/max and the radix histograms use every thread. Unstaged, the kernel is launched with
+ * logical_threads threads. STAGED (kStagedMinMaxWeight): the costs and an unsafe flag per rollout
+ * are staged in shared memory and more threads are launched; the float results are bitwise the same.
  */
-__global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ trajectory_costs_d,
+template <bool STAGED>
+__global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float* __restrict__ trajectory_costs_d,
                                    const int* __restrict__ rollout_crash_status_d, float lambda_inv,
                                    float normalization_percentile, float range_epsilon,
                                    CostWeightStats* __restrict__ stats_d)
 {
+  const int T = logical_threads;
   extern __shared__ float reduction[];
   float* min_values = reduction;
-  float* max_values = min_values + blockDim.x;
-  float* raw_min_values = max_values + blockDim.x;
-  float* raw_max_values = raw_min_values + blockDim.x;
-  float* raw_cost_sums = raw_max_values + blockDim.x;
-  float* raw_cost_squared_sums = raw_cost_sums + blockDim.x;
-  int* eligible_counts = reinterpret_cast<int*>(raw_cost_squared_sums + blockDim.x);
-  int* finite_counts = eligible_counts + blockDim.x;
+  float* max_values = min_values + T;
+  float* raw_min_values = max_values + T;
+  float* raw_max_values = raw_min_values + T;
+  float* raw_cost_sums = raw_max_values + T;
+  float* raw_cost_squared_sums = raw_cost_sums + T;
+  int* eligible_counts = reinterpret_cast<int*>(raw_cost_squared_sums + T);
+  int* finite_counts = eligible_counts + T;
+  // STAGED: the costs (later the weights) and whether each rollout is unsafe.
+  float* staged_values = reinterpret_cast<float*>(finite_counts + T);
+  bool* staged_unsafe = reinterpret_cast<bool*>(staged_values + num_rollouts);
+  float* values = STAGED ? staged_values : trajectory_costs_d;
+  const auto unsafe_at = [&](int rollout) {
+    if constexpr (STAGED)
+      return staged_unsafe[rollout];
+    else
+      return rollout_crash_status_d != nullptr && rollout_crash_status_d[rollout] != 0;
+  };
+  const auto excluded = [&](int rollout, float cost) { return !isfinite(cost) || unsafe_at(rollout); };
   __shared__ unsigned int unsafe_rollout_count;
   __shared__ unsigned int reason_counts[3];
   __shared__ int first_event;
   __shared__ unsigned int histogram[256];
   __shared__ unsigned int quantile_key;
   __shared__ int quantile_rank;
+  __shared__ int minimum_count;
 
   if (threadIdx.x == 0)
   {
     unsafe_rollout_count = 0U;
     reason_counts[0] = reason_counts[1] = reason_counts[2] = 0U;
     first_event = 0x7fffffff;
+    minimum_count = 0;
   }
   __syncthreads();
-  float local_min = FLT_MAX;
-  float local_max = -FLT_MAX;
-  float local_raw_min = FLT_MAX;
-  float local_raw_max = -FLT_MAX;
-  float local_sum = 0.0F;
-  float local_squared_sum = 0.0F;
-  int local_eligible = 0;
-  int local_finite = 0;
   unsigned int local_unsafe = 0U;
   unsigned int local_reasons[3] = {};
   int local_first_event = 0x7fffffff;
   for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += blockDim.x)
   {
-    const float cost = trajectory_costs_d[rollout];
     const int status = rollout_crash_status_d != nullptr ? rollout_crash_status_d[rollout] : 0;
-    const bool unsafe = status != 0;
+    if constexpr (STAGED)
+    {
+      staged_values[rollout] = trajectory_costs_d[rollout];
+      staged_unsafe[rollout] = status != 0;
+    }
     local_reasons[0] += (status & mppi::safety::kLateral) != 0;
     local_reasons[1] += (status & mppi::safety::kObstacle) != 0;
     local_reasons[2] += (status & mppi::safety::kRoadBorder) != 0;
     const int event = status & ~mppi::safety::kReasonMask;
     if (event != 0)
       local_first_event = min(local_first_event, event);
-    local_unsafe += unsafe ? 1U : 0U;
-    if (!isfinite(cost))
-      continue;
-    local_raw_min = fminf(local_raw_min, cost);
-    local_raw_max = fmaxf(local_raw_max, cost);
-    local_sum += cost;
-    local_squared_sum = fmaf(cost, cost, local_squared_sum);
-    ++local_finite;
-    if (!unsafe)
-    {
-      local_min = fminf(local_min, cost);
-      local_max = fmaxf(local_max, cost);
-      ++local_eligible;
-    }
+    local_unsafe += status != 0 ? 1U : 0U;
   }
-  min_values[threadIdx.x] = local_min;
-  max_values[threadIdx.x] = local_max;
-  raw_min_values[threadIdx.x] = local_raw_min;
-  raw_max_values[threadIdx.x] = local_raw_max;
-  raw_cost_sums[threadIdx.x] = local_sum;
-  raw_cost_squared_sums[threadIdx.x] = local_squared_sum;
-  eligible_counts[threadIdx.x] = local_eligible;
-  finite_counts[threadIdx.x] = local_finite;
   if (local_unsafe != 0U)
     atomicAdd(&unsafe_rollout_count, local_unsafe);
   for (int reason = 0; reason < 3; ++reason)
@@ -1206,7 +1201,44 @@ __global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ traject
   if (local_first_event != 0x7fffffff)
     atomicMin(&first_event, local_first_event);
   __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+  if (threadIdx.x < T)
+  {
+    float local_min = FLT_MAX;
+    float local_max = -FLT_MAX;
+    float local_raw_min = FLT_MAX;
+    float local_raw_max = -FLT_MAX;
+    float local_sum = 0.0F;
+    float local_squared_sum = 0.0F;
+    int local_eligible = 0;
+    int local_finite = 0;
+    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += T)
+    {
+      const float cost = values[rollout];
+      if (!isfinite(cost))
+        continue;
+      local_raw_min = fminf(local_raw_min, cost);
+      local_raw_max = fmaxf(local_raw_max, cost);
+      local_sum += cost;
+      local_squared_sum = fmaf(cost, cost, local_squared_sum);
+      ++local_finite;
+      if (!unsafe_at(rollout))
+      {
+        local_min = fminf(local_min, cost);
+        local_max = fmaxf(local_max, cost);
+        ++local_eligible;
+      }
+    }
+    min_values[threadIdx.x] = local_min;
+    max_values[threadIdx.x] = local_max;
+    raw_min_values[threadIdx.x] = local_raw_min;
+    raw_max_values[threadIdx.x] = local_raw_max;
+    raw_cost_sums[threadIdx.x] = local_sum;
+    raw_cost_squared_sums[threadIdx.x] = local_squared_sum;
+    eligible_counts[threadIdx.x] = local_eligible;
+    finite_counts[threadIdx.x] = local_finite;
+  }
+  __syncthreads();
+  for (int stride = T / 2; stride > 0; stride >>= 1)
   {
     if (threadIdx.x < stride)
     {
@@ -1247,8 +1279,8 @@ __global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ traject
       __syncthreads();
       for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += blockDim.x)
       {
-        const float cost = trajectory_costs_d[rollout];
-        if (!isfinite(cost) || (rollout_crash_status_d != nullptr && rollout_crash_status_d[rollout] != 0))
+        const float cost = values[rollout];
+        if (excluded(rollout, cost))
           continue;
         // Ordered IEEE-754 keys support negative costs and collapse signed zeros to one value.
         const unsigned int bits = __float_as_uint(cost == 0.0F ? 0.0F : cost);
@@ -1276,17 +1308,13 @@ __global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ traject
   const unsigned int quantile_bits = (quantile_key & 0x80000000U) != 0U ? quantile_key ^ 0x80000000U : ~quantile_key;
   const float upper_cost = eligible_count > 0 && min_cost != max_cost ? __uint_as_float(quantile_bits) : min_cost;
   const float cost_range = upper_cost - min_cost;
-  float* weight_sums = min_values;
-  float* squared_weight_sums = max_values;
-  float local_weight_sum = 0.0F;
-  float local_squared_weight_sum = 0.0F;
   int local_minimum_count = 0;
   for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += blockDim.x)
   {
-    const float cost = trajectory_costs_d[rollout];
-    if (!isfinite(cost) || (rollout_crash_status_d != nullptr && rollout_crash_status_d[rollout] != 0))
+    const float cost = values[rollout];
+    if (excluded(rollout, cost))
     {
-      trajectory_costs_d[rollout] = 0.0F;
+      values[rollout] = 0.0F;
       continue;
     }
     float normalized_cost = cost > upper_cost ? 1.0F : 0.0F;
@@ -1301,29 +1329,41 @@ __global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ traject
       normalized_cost = fmaxf(0.0F, fminf(1.0F, normalized_cost));
     }
     local_minimum_count += normalized_cost == 0.0F ? 1 : 0;
-    const float weight = expf(-lambda_inv * normalized_cost);
-    trajectory_costs_d[rollout] = weight;
-    local_weight_sum += weight;
-    local_squared_weight_sum += weight * weight;
+    values[rollout] = expf(-lambda_inv * normalized_cost);
   }
-  weight_sums[threadIdx.x] = local_weight_sum;
-  squared_weight_sums[threadIdx.x] = local_squared_weight_sum;
-  eligible_counts[threadIdx.x] = local_minimum_count;
+  if (local_minimum_count != 0)
+    atomicAdd(&minimum_count, local_minimum_count);
   __syncthreads();
-  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1)
+  // Excluded rollouts hold weight 0.0F, which leaves the sums bitwise unchanged.
+  float* weight_sums = min_values;
+  float* squared_weight_sums = max_values;
+  if (threadIdx.x < T)
+  {
+    float local_weight_sum = 0.0F;
+    float local_squared_weight_sum = 0.0F;
+    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += T)
+    {
+      const float weight = values[rollout];
+      local_weight_sum += weight;
+      local_squared_weight_sum += weight * weight;
+    }
+    weight_sums[threadIdx.x] = local_weight_sum;
+    squared_weight_sums[threadIdx.x] = local_squared_weight_sum;
+  }
+  __syncthreads();
+  for (int stride = T / 2; stride > 0; stride >>= 1)
   {
     if (threadIdx.x < stride)
     {
       weight_sums[threadIdx.x] += weight_sums[threadIdx.x + stride];
       squared_weight_sums[threadIdx.x] += squared_weight_sums[threadIdx.x + stride];
-      eligible_counts[threadIdx.x] += eligible_counts[threadIdx.x + stride];
     }
     __syncthreads();
   }
   const float weight_sum = weight_sums[0];
   const float inverse_sum = weight_sum > 0.0F ? 1.0F / weight_sum : 0.0F;
   for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += blockDim.x)
-    trajectory_costs_d[rollout] *= inverse_sum;
+    trajectory_costs_d[rollout] = values[rollout] * inverse_sum;
   if (threadIdx.x == 0)
   {
     stats_d->rollout_min_cost = eligible_count > 0 ? min_cost : FLT_MAX;
@@ -1347,7 +1387,7 @@ __global__ void minMaxWeightKernel(int num_rollouts, float* __restrict__ traject
     stats_d->first_violation_status = first_event == 0x7fffffff ? 0 : first_event;
     stats_d->finite_count = finite_count;
     stats_d->eligible_count = eligible_count;
-    stats_d->minimum_cost_count = eligible_counts[0];
+    stats_d->minimum_cost_count = minimum_count;
   }
 }
 
@@ -1893,9 +1933,21 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
     threads *= 2;
   }
   const size_t shared_bytes = static_cast<size_t>(threads) * (6U * sizeof(float) + 2U * sizeof(int));
-  minMaxWeightKernel<<<1, threads, shared_bytes, stream>>>(
-      num_rollouts, trajectory_costs_d, rollout_crash_status_d, lambda_inv,
-      normalization_percentile, range_epsilon, stats_d);
+  const size_t staged_bytes = shared_bytes + static_cast<size_t>(num_rollouts) * (sizeof(float) + 1U);
+  if ((gpuOptimizations() & kStagedMinMaxWeight) != 0 && staged_bytes <= 96U * 1024U)
+  {
+    HANDLE_ERROR(cudaFuncSetAttribute(minMaxWeightKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(staged_bytes)));
+    minMaxWeightKernel<true><<<1, 1024, staged_bytes, stream>>>(num_rollouts, threads, trajectory_costs_d,
+                                                                rollout_crash_status_d, lambda_inv,
+                                                                normalization_percentile, range_epsilon, stats_d);
+  }
+  else
+  {
+    minMaxWeightKernel<false><<<1, threads, shared_bytes, stream>>>(num_rollouts, threads, trajectory_costs_d,
+                                                                    rollout_crash_status_d, lambda_inv,
+                                                                    normalization_percentile, range_epsilon, stats_d);
+  }
   HANDLE_ERROR(cudaGetLastError());
   if (synchronize)
   {
