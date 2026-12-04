@@ -3,8 +3,7 @@
  * Opt-in GPU fast paths of the split rollout and the colored-noise sampler.
  *
  * Every path computes bitwise the same results as the code it replaces (the original kernels stay as
- * the reference implementation and are used whenever a path is off or its preconditions do not hold),
- * except kCompactOutputsRounded, which rounds some rollout outputs (see CompactCostOutputs).
+ * the reference implementation and are used whenever a path is off or its preconditions do not hold).
  *
  * The mask is process-wide. An application selects it with setGpuOptimizations(); the environment
  * variable MPPI_GPU_OPT (decimal mask), when set, overrides that choice, for benchmarking and A/B
@@ -30,25 +29,21 @@ enum GpuOptimization : unsigned
   /// rearrangeNoise + setGaussianControls in one kernel (two controls, one distribution).
   kFusedNoiseControls = 32U,
   /// minMaxWeightKernel with the costs staged through shared memory.
-  kStagedMinMaxWeight = 128U,
+  kStagedMinMaxWeight = 64U,
   /// The flat cost's reduction with one thread per rollout (same tree, same order).
-  kPerRolloutCostReduce = 256U,
-  /// Compact rollout outputs between dynamics and cost, rebuilt exactly (CompactCostOutputs mode 1).
-  kCompactOutputsExact = 1024U,
-  /// Compact rollout outputs, ROUNDED (CompactCostOutputs mode 2). Not bitwise identical.
-  kCompactOutputsRounded = 2048U,
-  /// Dynamics in time chunks on a high-priority stream, overlapping the cost of the previous chunk.
-  /// Needs kFlatCost, kRegisterDynamics and a compact output mode.
-  kTimePipeline = 4096U,
-  /// With kTimePipeline: the last chunk's terminal costs on num_rollouts extra threads instead of on
-  /// each rollout's last-step thread, so they no longer diverge the warps of the last time steps.
-  kDenseTerminalCost = 16384U,
+  kPerRolloutCostReduce = 128U,
+  /// Dynamics in time chunks on a high-priority stream, overlapping the cost of the previous chunk; the
+  /// dynamics write the cost's CompactCostOutputs. Needs kFlatCost and kRegisterDynamics.
+  kTimePipeline = 256U,
+  /// The terminal costs on num_rollouts extra flat cost threads instead of on each rollout's last-step
+  /// thread, so they no longer diverge the warps of the last timesteps. Needs kFlatCost.
+  kDenseTerminalCost = 512U,
 };
 
-/// The bitwise-identical set: everything above but the model bits and kCompactOutputsRounded.
+/// Every fast path (all bitwise identical); the model bits are left to the application.
 constexpr unsigned kExactGpuOptimizations = kRegisterDynamics | kCoalescedNoise | kFlatCost | kFusedNoiseControls |
-                                            kStagedMinMaxWeight | kPerRolloutCostReduce | kCompactOutputsExact |
-                                            kTimePipeline | kDenseTerminalCost;
+                                            kStagedMinMaxWeight | kPerRolloutCostReduce | kTimePipeline |
+                                            kDenseTerminalCost;
 
 namespace detail
 {

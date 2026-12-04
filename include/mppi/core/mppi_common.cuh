@@ -16,15 +16,15 @@ namespace kernels
 {
 /**
  * Customization point for the split rollout's dynamics phase (kRegisterDynamics). A model may
- * specialize this for its sampler and provide
- *   static bool launch(DYN_T* dynamics, SAMPLING_T* sampling, float dt, int num_timesteps,
- *                      int num_rollouts, const float* init_x_d, float* y_d, cudaStream_t stream);
- *   static bool launchCompact(..., int mode);  // y_d in CompactCostOutputs<COST_T> layout `mode`
- *   static bool launchCompactTime(DYN_T*, SAMPLING_T*, float dt, int num_timesteps, int num_rollouts,
- *                                 int t_begin, int t_end, const float* init_x_d, float* state_d,
- *                                 float* y_d, cudaStream_t stream, int mode);  // kTimePipeline
- * each returning false to fall back to rolloutDynamicsKernel. A replacement must write the same y_d
- * (or its compact form) and the same constrained controls as rolloutDynamicsKernel.
+ * specialize this for its sampler (available = true) and provide
+ *   static bool launch(DYN_T* dynamics, SAMPLING_T* sampling, float dt, int num_timesteps, int num_rollouts,
+ *                      int t_begin, int t_end, const float* init_x_d, float* state_d, float* y_d,
+ *                      bool compact, cudaStream_t stream);
+ * which rolls out the timesteps [t_begin, t_end) of every rollout and returns false to fall back to
+ * rolloutDynamicsKernel. It must write the same y_d and the same constrained controls as
+ * rolloutDynamicsKernel; with compact, y_d instead holds CompactCostOutputs<COST_T>::kWords floats per
+ * (rollout, timestep). The whole horizon is one call with state_d = nullptr; kTimePipeline calls it per
+ * time chunk (t_begin a multiple of 4), resuming from and saving to state_d (STATE_DIM x num_rollouts).
  */
 template <class DYN_T, class SAMPLING_T>
 struct CustomRolloutDynamics
@@ -33,15 +33,13 @@ struct CustomRolloutDynamics
 };
 
 /**
- * kCompactOutputsExact / kCompactOutputsRounded: a cost may declare that the rollout outputs it reads
- * can be stored in fewer words, words(mode) per (rollout, t), and rebuilt by expand<mode>() before
- * the flat cost kernel evaluates them. Mode 1 must rebuild the outputs exactly; mode 2 may round.
- * Used only together with a CustomRolloutDynamics::launchCompact that writes that layout.
+ * kTimePipeline: a cost may declare that the rollout outputs it reads fit in kWords floats per
+ * (rollout, timestep), rebuilt exactly by expand(stored, y) before rolloutCostFlatKernel evaluates them.
  */
 template <class COST_T>
 struct CompactCostOutputs
 {
-  static constexpr bool available = false;
+  static constexpr int kWords = 0;  // no compact layout
 };
 
 /** Scalar statistics produced by the fused rollout cost-normalization/weight kernel. */
