@@ -20,10 +20,16 @@ enum GpuOptimization : unsigned
   kFusedNoiseControls = 1U << 1U,
   /// minMaxWeightKernel with the costs staged through shared memory.
   kStagedMinMaxWeight = 1U << 2U,
+  /// rolloutCostFlatKernel (one thread per (rollout, timestep)) + a separate exact reduction.
+  kFlatCost = 1U << 3U,
+  /// The terminal costs on num_rollouts extra flat cost threads instead of on each rollout's last-step
+  /// thread, so they no longer diverge the warps of the last timesteps. Needs kFlatCost.
+  kDenseTerminalCost = 1U << 4U,
 };
 
 /// Every fast path (the default).
-constexpr unsigned kAllGpuOptimizations = kCoalescedNoise | kFusedNoiseControls | kStagedMinMaxWeight;
+constexpr unsigned kAllGpuOptimizations =
+    kCoalescedNoise | kFusedNoiseControls | kStagedMinMaxWeight | kFlatCost | kDenseTerminalCost;
 
 namespace detail
 {
