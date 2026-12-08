@@ -1878,7 +1878,8 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
   {
     // The legacy transform default is only 64 threads because it launches many blocks. This
     // fused global reduction uses one block, so expose enough warps to hide the array-scan latency.
-    requested_threads = requested_threads < 256 ? 256 : requested_threads;
+    const int min_threads = (gpuOptimizations() & kWideMinMaxWeight) != 0 ? 1024 : 256;
+    requested_threads = requested_threads < min_threads ? min_threads : requested_threads;
   }
   if (requested_threads < 32)
   {
