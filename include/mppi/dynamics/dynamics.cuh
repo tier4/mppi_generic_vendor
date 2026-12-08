@@ -248,16 +248,24 @@ public:
   {
     for (int i = 0; i < CONTROL_DIM; i++)
     {
-      if (fabsf(control[i]) < this->control_deadband_[i])
-      {
-        control[i] = this->zero_control_[i];
-      }
-      else
-      {
-        control[i] += this->control_deadband_[i] * -mppi::math::sign(control[i]);
-      }
-      control[i] = fminf(fmaxf(this->control_rngs_[i].x, control[i]), this->control_rngs_[i].y);
+      control[i] = constrainControl(control[i], this->control_deadband_[i], this->zero_control_[i],
+                                    this->control_rngs_[i]);
     }
+  }
+
+  /** enforceConstraints for one control component: the deadband, then the range clamp. */
+  __host__ __device__ static float constrainControl(float control, const float deadband, const float zero_control,
+                                                    const float2 range)
+  {
+    if (fabsf(control) < deadband)
+    {
+      control = zero_control;
+    }
+    else
+    {
+      control += deadband * -mppi::math::sign(control);
+    }
+    return fminf(fmaxf(range.x, control), range.y);
   }
 
   /**
