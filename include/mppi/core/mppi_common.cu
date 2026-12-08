@@ -1137,18 +1137,17 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
                                    float normalization_percentile, float range_epsilon,
                                    CostWeightStats* __restrict__ stats_d)
 {
-  const int T = logical_threads;
   extern __shared__ float reduction[];
   float* min_values = reduction;
-  float* max_values = min_values + T;
-  float* raw_min_values = max_values + T;
-  float* raw_max_values = raw_min_values + T;
-  float* raw_cost_sums = raw_max_values + T;
-  float* raw_cost_squared_sums = raw_cost_sums + T;
-  int* eligible_counts = reinterpret_cast<int*>(raw_cost_squared_sums + T);
-  int* finite_counts = eligible_counts + T;
+  float* max_values = min_values + logical_threads;
+  float* raw_min_values = max_values + logical_threads;
+  float* raw_max_values = raw_min_values + logical_threads;
+  float* raw_cost_sums = raw_max_values + logical_threads;
+  float* raw_cost_squared_sums = raw_cost_sums + logical_threads;
+  int* eligible_counts = reinterpret_cast<int*>(raw_cost_squared_sums + logical_threads);
+  int* finite_counts = eligible_counts + logical_threads;
   // STAGED: the costs (later the weights) and whether each rollout is unsafe.
-  float* staged_values = reinterpret_cast<float*>(finite_counts + T);
+  float* staged_values = reinterpret_cast<float*>(finite_counts + logical_threads);
   bool* staged_unsafe = reinterpret_cast<bool*>(staged_values + num_rollouts);
   float* values = STAGED ? staged_values : trajectory_costs_d;
   const auto unsafe_at = [&](int rollout) {
@@ -1201,7 +1200,7 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
   if (local_first_event != 0x7fffffff)
     atomicMin(&first_event, local_first_event);
   __syncthreads();
-  if (threadIdx.x < T)
+  if (threadIdx.x < logical_threads)
   {
     float local_min = FLT_MAX;
     float local_max = -FLT_MAX;
@@ -1211,7 +1210,7 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
     float local_squared_sum = 0.0F;
     int local_eligible = 0;
     int local_finite = 0;
-    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += T)
+    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += logical_threads)
     {
       const float cost = values[rollout];
       if (!isfinite(cost))
@@ -1238,7 +1237,7 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
     finite_counts[threadIdx.x] = local_finite;
   }
   __syncthreads();
-  for (int stride = T / 2; stride > 0; stride >>= 1)
+  for (int stride = logical_threads / 2; stride > 0; stride >>= 1)
   {
     if (threadIdx.x < stride)
     {
@@ -1337,11 +1336,11 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
   // Excluded rollouts hold weight 0.0F, which leaves the sums bitwise unchanged.
   float* weight_sums = min_values;
   float* squared_weight_sums = max_values;
-  if (threadIdx.x < T)
+  if (threadIdx.x < logical_threads)
   {
     float local_weight_sum = 0.0F;
     float local_squared_weight_sum = 0.0F;
-    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += T)
+    for (int rollout = threadIdx.x; rollout < num_rollouts; rollout += logical_threads)
     {
       const float weight = values[rollout];
       local_weight_sum += weight;
@@ -1351,7 +1350,7 @@ __global__ void minMaxWeightKernel(int num_rollouts, int logical_threads, float*
     squared_weight_sums[threadIdx.x] = local_squared_weight_sum;
   }
   __syncthreads();
-  for (int stride = T / 2; stride > 0; stride >>= 1)
+  for (int stride = logical_threads / 2; stride > 0; stride >>= 1)
   {
     if (threadIdx.x < stride)
     {
