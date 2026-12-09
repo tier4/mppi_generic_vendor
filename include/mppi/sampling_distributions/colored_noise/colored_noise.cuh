@@ -120,7 +120,10 @@ public:
     this->params_.offset_decay_rate = decay_rate;
   }
 
+  unsigned getEffectiveGpuOptimizations() const { return effective_gpu_optimizations_; }
+
 protected:
+  unsigned effective_gpu_optimizations_ = 0;
   __host__ void updateFrequencyScaling();
 
   cufftHandle plan_ = 0;

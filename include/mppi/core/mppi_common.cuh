@@ -303,7 +303,8 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize = true,
                               int* __restrict__ rollout_crash_status_d = nullptr, bool record_phases = false,
-                              bool cooperative_output = true, FlatCostScratch* workspace = nullptr);
+                              bool cooperative_output = true, FlatCostScratch* workspace = nullptr,
+                              unsigned allowed_optimizations = kAllGpuOptimizations);
 
 template <class DYN_T, class COST_T, typename SAMPLING_T>
 void launchRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling,
@@ -349,7 +350,7 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
                               const int* rollout_crash_status_d, float lambda_inv,
                               float normalization_percentile, float range_epsilon,
                               CostWeightStats* stats_d, cudaStream_t stream,
-                              bool synchronize = true);
+                              bool synchronize = true, bool* used_staging = nullptr);
 
 template <int NUM_ROLLOUTS>
 void launchWeightTransformKernel(float* __restrict__ costs_d, float2* __restrict__ baseline_and_norm_d,

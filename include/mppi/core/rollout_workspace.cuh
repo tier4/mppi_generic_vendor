@@ -13,8 +13,18 @@ namespace kernels
  * reserve() orders outstanding work before growth or stream rebinding. Each instance owns
  * its CUDA device resources; destruction is nonthrowing and waits for both streams.
  */
+struct RolloutDispatch
+{
+  unsigned requested = 0;
+  unsigned effective = 0;
+  const char* dynamics = "uninitialized";
+  const char* fallback = "none";
+  int chunks = 0;
+};
+
 struct FlatCostScratch
 {
+  RolloutDispatch dispatch;
   float* step_cost_d = nullptr;
   int* step_status_d = nullptr;
   float* terminal_cost_d = nullptr;

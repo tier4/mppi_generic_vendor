@@ -67,5 +67,16 @@ inline unsigned gpuOptimizations()
 {
   return detail::gpuOptimizationMask();
 }
+/** Restore the caller's mask even if a diagnostic run throws. Exclusive host use only. */
+class ScopedGpuOptimizations
+{
+public:
+  explicit ScopedGpuOptimizations(unsigned mask) : previous_(gpuOptimizations()) { setGpuOptimizations(mask); }
+  ~ScopedGpuOptimizations() { setGpuOptimizations(previous_); }
+  ScopedGpuOptimizations(const ScopedGpuOptimizations&) = delete;
+  ScopedGpuOptimizations& operator=(const ScopedGpuOptimizations&) = delete;
+private:
+  unsigned previous_;
+};
 }  // namespace kernels
 }  // namespace mppi

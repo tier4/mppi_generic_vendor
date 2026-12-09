@@ -65,7 +65,9 @@ VANILLA_MPPI_TEMPLATE
 void VanillaMPPI::chooseAppropriateKernel()
 {
   cudaDeviceProp deviceProp;
-  HANDLE_ERROR(cudaGetDeviceProperties(&deviceProp, 0));
+  int device_id = 0;
+  HANDLE_ERROR(cudaGetDevice(&device_id));
+  HANDLE_ERROR(cudaGetDeviceProperties(&deviceProp, device_id));
   unsigned single_kernel_byte_size = mppi::kernels::calcRolloutCombinedKernelSharedMemSize(
       this->model_, this->cost_, this->sampler_, this->params_.dynamics_rollout_dim_);
   unsigned split_dyn_kernel_byte_size = mppi::kernels::calcRolloutDynamicsKernelSharedMemSize(
@@ -134,7 +136,7 @@ void VanillaMPPI::chooseAppropriateKernel()
         this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
         this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
         this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, true,
-        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_, &this->rollout_workspace_);
+        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_, &this->rollout_workspace_, rollout_optimization_mask_);
   }
   auto end_split_kernel_time = std::chrono::steady_clock::now();
 
@@ -298,7 +300,7 @@ void VanillaMPPI::computeControl(const Eigen::Ref<const state_array>& state, int
             this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
             this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
             this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, false,
-            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_, &this->rollout_workspace_);
+            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_, &this->rollout_workspace_, rollout_optimization_mask_);
       }
       else if (this->getKernelChoiceAsEnum() == kernelType::USE_SINGLE_KERNEL)
       {
@@ -335,7 +337,7 @@ void VanillaMPPI::computeControl(const Eigen::Ref<const state_array>& state, int
       mppi::kernels::launchMinMaxWeightKernel(NUM_ROLLOUTS, this->getNormExpThreads(), this->trajectory_costs_d_,
                                               rollout_crash_status_d_, 1.0F / last_iteration_weight_lambda_,
                                               cost_normalization_percentile_, 1.0E-6F, weight_stats_d_ + opt_iter,
-                                              this->stream_, false);
+                                              this->stream_, false, &used_staged_weights_);
     }
     // The fused kernel normalizes weights in-place; sampler reduction therefore uses unity.
     this->setNormalizer(1.0F);

@@ -476,6 +476,7 @@ __host__ void COLORED_NOISE::generateSamples(const int& optimization_stride, con
   dim3 grid(num_trajectories_grid_x, variance_grid_y, control_grid_z);
   dim3 block(BLOCKSIZE_X, BLOCKSIZE_Y, BLOCKSIZE_Z);
   const unsigned optimizations = mppi::kernels::gpuOptimizations();
+  effective_gpu_optimizations_ = optimizations & mppi::kernels::kCoalescedNoise;
   if ((optimizations & mppi::kernels::kCoalescedNoise) != 0)
   {
     const int total = num_trajectories * this->CONTROL_DIM * freq_size;
@@ -500,6 +501,7 @@ __host__ void COLORED_NOISE::generateSamples(const int& optimization_stride, con
   {
     const long long total = static_cast<long long>(this->getNumRollouts()) * this->getNumTimesteps();
     const int grid_size = static_cast<int>((total + 255) / 256);
+    effective_gpu_optimizations_ |= mppi::kernels::kFusedNoiseControls;
     rearrangeAndSetControls2<<<grid_size, 256, 0, this->stream_>>>(
         noise_in_time_d_, frequency_sigma_d_, this->control_means_d_, this->std_dev_d_, this->control_samples_d_,
         this->getNumRollouts(), this->getNumTimesteps(), optimization_stride, this->getOffsetDecayRate(),

@@ -90,6 +90,13 @@ public:
     return cooperative_dynamics_output_stores_;
   }
 
+  void setRolloutOptimizationMask(unsigned mask) { rollout_optimization_mask_ = mask; }
+  const mppi::kernels::RolloutDispatch& getRolloutDispatch() const
+  {
+    return this->rollout_workspace_.dispatch;
+  }
+  bool usedStagedWeights() const { return used_staged_weights_; }
+
   /** Configure robust weighting, the ESS target, and bounded temperature feedback. */
   void configureEssLambdaAdaptation(float target_ess_ratio, float adaptation_gain,
                                     float lambda_min, float lambda_max,
@@ -193,6 +200,8 @@ protected:
   void smoothControlTrajectory();
 
 private:
+  unsigned rollout_optimization_mask_ = mppi::kernels::kAllGpuOptimizations;
+  bool used_staged_weights_ = false;
   bool cooperative_dynamics_output_stores_ = true;
   // ======== MUST BE OVERWRITTEN =========
   void allocateCUDAMemory();
