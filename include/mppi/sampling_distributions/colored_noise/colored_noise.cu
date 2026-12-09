@@ -495,7 +495,7 @@ __host__ void COLORED_NOISE::generateSamples(const int& optimization_stride, con
   // Change axes ordering from [trajectories, control, time] to [trajectories, time, control]
   const int reorder_grid_y = mppi::math::int_ceil(this->getNumTimesteps(), BLOCKSIZE_Y);
   dim3 reorder_grid(num_trajectories_grid_x, reorder_grid_y, control_grid_z);
-  if ((optimizations & mppi::kernels::kFusedNoiseControls) != 0 && this->CONTROL_DIM == 2 &&
+  if (MPPI_FUSED_NOISE_PRECISE_MATH && (optimizations & mppi::kernels::kFusedNoiseControls) != 0 && this->CONTROL_DIM == 2 &&
       this->getNumDistributions() == 1 && !this->params_.time_specific_std_dev)
   {
     const long long total = static_cast<long long>(this->getNumRollouts()) * this->getNumTimesteps();

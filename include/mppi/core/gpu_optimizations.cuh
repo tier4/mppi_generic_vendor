@@ -8,6 +8,13 @@
  * fast paths match them bit for bit. Applications keep the default.
  */
 
+// NVCC exposes no reliable macro for --fmad/--prec-div. The embedding build must
+// certify default contraction, precise division and gradual underflow; otherwise use
+// the reference two-pass sampler. Reconfigure when CUDA flags change.
+#ifndef MPPI_FUSED_NOISE_PRECISE_MATH
+#define MPPI_FUSED_NOISE_PRECISE_MATH 0
+#endif
+
 namespace mppi
 {
 namespace kernels

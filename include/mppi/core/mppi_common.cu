@@ -1865,12 +1865,13 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   }
   using CustomDynamics = CustomRolloutDynamics<DYN_T, SAMPLING_T>;
   const unsigned optimizations = gpuOptimizations();
+  dim3 flat_block(128, 1, 1);
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
   const bool flat_cost = FlatCostCompatibility<COST_T, SAMPLING_T>::available && workspace != nullptr && (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
                          sampling->getNumDistributions() == 1 &&
                          dimCostBlock.x == static_cast<unsigned>(num_timesteps) &&
                          supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, false>, 128,
-                           calcRolloutCostKernelSharedMemSize(costs, sampling, dim3(128, 1, 1))) &&
+                           calcRolloutCostKernelSharedMemSize(costs, sampling, flat_block)) &&
                          supportsKernelLaunch(rolloutCostFlatReduceKernel, num_timesteps,
                                               sizeof(float) * num_timesteps);
   // kTimePipeline: the custom dynamics run in time chunks on a high-priority side stream and write the
@@ -1882,7 +1883,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   {
     pipeline_supported = flat_cost && Pipeline::supports(dynamics, sampling, num_timesteps, num_rollouts) &&
       supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, 128,
-                           calcRolloutCostKernelSharedMemSize(costs, sampling, dim3(128, 1, 1)));
+                           calcRolloutCostKernelSharedMemSize(costs, sampling, flat_block));
   }
   const bool time_pipelined = pipeline_supported && (optimizations & kTimePipeline) != 0 &&
                               (optimizations & kRegisterDynamics) != 0;
