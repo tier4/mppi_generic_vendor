@@ -1868,7 +1868,11 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
   const bool flat_cost = workspace != nullptr && (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
                          sampling->getNumDistributions() == 1 &&
-                         dimCostBlock.x == static_cast<unsigned>(num_timesteps);
+                         dimCostBlock.x == static_cast<unsigned>(num_timesteps) &&
+                         supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, false>, 128,
+                           calcRolloutCostKernelSharedMemSize(costs, sampling, dim3(128, 1, 1))) &&
+                         supportsKernelLaunch(rolloutCostFlatReduceKernel, num_timesteps,
+                                              sizeof(float) * num_timesteps);
   // kTimePipeline: the custom dynamics run in time chunks on a high-priority side stream and write the
   // cost's compact outputs; the cost of chunk k (launch stream) overlaps the dynamics of chunk k + 1.
   constexpr bool can_pipeline = CustomDynamics::available && CompactCostOutputs<COST_T>::kWords > 0;
@@ -1923,7 +1927,6 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
         const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
         const long long threads = static_cast<long long>(num_rollouts) * (t_end - t_begin) +
                                   (dense_terminal && t_end == num_timesteps ? num_rollouts : 0);
-        HANDLE_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
         kernel<<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
             costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, time_pipelined ? scratch.compact_d : y_d,
             scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, t_begin, t_end - t_begin,
@@ -2163,10 +2166,9 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
   }
   const size_t shared_bytes = static_cast<size_t>(threads) * (6U * sizeof(float) + 2U * sizeof(int));
   const size_t staged_bytes = shared_bytes + static_cast<size_t>(num_rollouts) * (sizeof(float) + 1U);
-  if ((gpuOptimizations() & kStagedMinMaxWeight) != 0 && staged_bytes <= 96U * 1024U)
+  if ((gpuOptimizations() & kStagedMinMaxWeight) != 0 &&
+      supportsKernelLaunch(minMaxWeightKernel<true>, 1024, staged_bytes))
   {
-    HANDLE_ERROR(cudaFuncSetAttribute(minMaxWeightKernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(staged_bytes)));
     minMaxWeightKernel<true><<<1, 1024, staged_bytes, stream>>>(num_rollouts, threads, trajectory_costs_d,
                                                                 rollout_crash_status_d, lambda_inv,
                                                                 normalization_percentile, range_epsilon, stats_d);

@@ -10,6 +10,7 @@
 
 #include <mppi/core/gpu_optimizations.cuh>
 #include <mppi/core/rollout_workspace.cuh>
+#include <mppi/core/kernel_launch_support.cuh>
 
 namespace mppi
 {
