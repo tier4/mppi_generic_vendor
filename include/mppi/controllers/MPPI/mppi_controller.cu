@@ -480,7 +480,8 @@ void VanillaMPPI::allocateCUDAMemory()
 {
   PARENT_CLASS::allocateCUDAMemoryHelper();
   this->rollout_workspace_.reserve(NUM_ROLLOUTS, MAX_TIMESTEPS, DYN_T::STATE_DIM,
-                                  mppi::kernels::kTimePipelineChunks, this->stream_);
+                                  mppi::kernels::kTimePipelineChunks, this->stream_,
+                                  mppi::kernels::CompactCostOutputs<COST_T>::kWords);
   ensureWeightStatsCapacity(std::max(1, this->getNumIters()));
   HANDLE_ERROR(cudaMalloc((void**)&rollout_crash_status_d_, NUM_ROLLOUTS * sizeof(int)));
   HANDLE_ERROR(cudaMalloc((void**)&raw_rollout_costs_d_, NUM_ROLLOUTS * sizeof(float)));

@@ -507,6 +507,16 @@ __global__ void rolloutCostFlatReduceKernel(const int num_timesteps, const int n
   }
 }
 
+// Preserve the public full-output layout for sampled/top trajectories and visualization.
+template <class COST_T>
+__global__ void expandCompactOutputs(const float* compact, float* full, size_t count)
+{
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count)
+    CompactCostOutputs<COST_T>::expand(compact + i * CompactCostOutputs<COST_T>::kWords,
+                                       full + i * COST_T::OUTPUT_DIM);
+}
+
 template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT>
 __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restrict__ sampling, float dt,
                                       const int num_timesteps, const int num_rollouts,
@@ -1905,7 +1915,8 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
     {
       auto& scratch = *workspace;
       scratch.reserve(num_rollouts, num_timesteps, time_pipelined ? DYN_T::STATE_DIM : 0,
-                      time_pipelined ? kTimePipelineChunks : 0, stream);
+                      time_pipelined ? kTimePipelineChunks : 0, stream,
+                      time_pipelined ? CompactCostOutputs<COST_T>::kWords : 0);
       const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
       const auto launch_flat = [&](auto kernel, int t_begin, int t_end) {
         dim3 block(128, 1, 1);
@@ -1914,7 +1925,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                                   (dense_terminal && t_end == num_timesteps ? num_rollouts : 0);
         HANDLE_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
         kernel<<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
-            costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
+            costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, time_pipelined ? scratch.compact_d : y_d,
             scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, t_begin, t_end - t_begin,
             dense_terminal);
         HANDLE_ERROR(cudaGetLastError());
@@ -1936,7 +1947,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
           {
             const int t1 = std::min(num_timesteps, t0 + len);
             if (!CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, t0, t1, init_x_d,
-                                        scratch.state_d, y_d, true, scratch.dynamics_stream))
+                                        scratch.state_d, scratch.compact_d, true, scratch.dynamics_stream))
             {
               throw std::runtime_error("kTimePipeline: the custom dynamics refused a time chunk");
             }
@@ -1945,6 +1956,10 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
             HANDLE_ERROR(cudaStreamWaitEvent(stream, scratch.chunk_events[k], 0));
             launch_flat(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, t0, t1);
           }
+          const size_t count = static_cast<size_t>(num_rollouts) * num_timesteps;
+          expandCompactOutputs<COST_T><<<(count + 127) / 128, 128, 0, stream>>>(
+              scratch.compact_d, y_d, count);
+          HANDLE_ERROR(cudaGetLastError());
         }
       }
       rolloutCostFlatReduceKernel<<<num_rollouts, num_timesteps, sizeof(float) * num_timesteps, stream>>>(

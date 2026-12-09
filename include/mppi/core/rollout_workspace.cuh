@@ -19,6 +19,8 @@ struct FlatCostScratch
   int* step_status_d = nullptr;
   float* terminal_cost_d = nullptr;
   float* state_d = nullptr;
+  float* compact_d = nullptr;
+  int output_words = 0;
   size_t steps = 0;
   int rollouts = 0;
   int state_words = 0;
@@ -45,11 +47,14 @@ struct FlatCostScratch
     cudaFree(step_status_d);
     cudaFree(terminal_cost_d);
     cudaFree(state_d);
+    cudaFree(compact_d);
     for (auto event : chunk_events) cudaEventDestroy(event);
     if (start_event) cudaEventDestroy(start_event);
     if (dynamics_stream) cudaStreamDestroy(dynamics_stream);
     step_cost_d = terminal_cost_d = state_d = nullptr;
     step_status_d = nullptr;
+    compact_d = nullptr;
+    output_words = 0;
     steps = 0;
     rollouts = state_words = 0;
     chunk_events.clear();
@@ -66,6 +71,8 @@ struct FlatCostScratch
     swap(step_status_d, other.step_status_d);
     swap(terminal_cost_d, other.terminal_cost_d);
     swap(state_d, other.state_d);
+    swap(compact_d, other.compact_d);
+    swap(output_words, other.output_words);
     swap(steps, other.steps);
     swap(rollouts, other.rollouts);
     swap(state_words, other.state_words);
@@ -76,16 +83,16 @@ struct FlatCostScratch
     swap(chunk_events, other.chunk_events);
   }
 
-  void reserve(int count, int horizon, int state_dim, int chunks, cudaStream_t stream)
+  void reserve(int count, int horizon, int state_dim, int chunks, cudaStream_t stream, int compact_words = 0)
   {
-    if (count <= 0 || horizon <= 0 || state_dim < 0 || chunks < 0)
+    if (count <= 0 || horizon <= 0 || state_dim < 0 || chunks < 0 || compact_words < 0)
       throw std::invalid_argument("Invalid rollout workspace dimensions");
     int current = -1;
     HANDLE_ERROR(cudaGetDevice(&current));
     if (device >= 0 && current != device)
       throw std::invalid_argument("Rollout workspace belongs to another CUDA device");
     const size_t total = static_cast<size_t>(count) * horizon;
-    if (total <= steps && count <= rollouts && state_dim <= state_words &&
+    if (total <= steps && count <= rollouts && state_dim <= state_words && compact_words <= output_words &&
         chunks <= static_cast<int>(chunk_events.size()))
     {
       if (owner_stream != stream)
@@ -104,9 +111,12 @@ struct FlatCostScratch
     next.steps = std::max(total, steps);
     next.rollouts = std::max(count, rollouts);
     next.state_words = std::max(state_dim, state_words);
+    next.output_words = std::max(compact_words, output_words);
     HANDLE_ERROR(cudaMalloc(&next.step_cost_d, sizeof(float) * next.steps));
     HANDLE_ERROR(cudaMalloc(&next.step_status_d, sizeof(int) * next.steps));
     HANDLE_ERROR(cudaMalloc(&next.terminal_cost_d, sizeof(float) * next.rollouts));
+    if (next.output_words)
+      HANDLE_ERROR(cudaMalloc(&next.compact_d, sizeof(float) * next.output_words * next.steps));
     if (next.state_words)
       HANDLE_ERROR(cudaMalloc(&next.state_d, sizeof(float) * next.state_words * next.rollouts));
     chunks = std::max(chunks, static_cast<int>(chunk_events.size()));
