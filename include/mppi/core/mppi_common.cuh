@@ -44,6 +44,25 @@ struct CompactCostOutputs
   static constexpr int kWords = 0;  // no compact layout
 };
 
+/** Opt in only when cost and sampler are independent of the original block/thread mapping,
+ * each timestep can be evaluated independently, and terminal cost has no running-cost side effects.
+ */
+template <class COST_T, class SAMPLING_T>
+struct FlatCostCompatibility
+{
+  static constexpr bool available = false;
+};
+
+/** Opt in for an exact dynamics/cost/sampler triple sharing one compact layout.
+ * supports() must preflight every chunk before any controls or outputs are modified.
+ * A successful preflight guarantees launch() accepts all four-aligned chunks of this horizon.
+ */
+template <class DYN_T, class COST_T, class SAMPLING_T>
+struct PipelineCompatibility
+{
+  static constexpr bool available = false;
+};
+
 /** Scalar statistics produced by the fused rollout cost-normalization/weight kernel. */
 struct CostWeightStats
 {

@@ -1,5 +1,6 @@
 #pragma once
 #include <mppi/utils/gpu_err_chk.cuh>
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <tuple>
