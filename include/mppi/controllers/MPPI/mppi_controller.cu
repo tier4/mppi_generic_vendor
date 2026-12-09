@@ -174,6 +174,7 @@ VanillaMPPI::~VanillaMPPIController()
 VANILLA_MPPI_TEMPLATE
 void VanillaMPPI::releaseWeightBuffers() noexcept
 {
+  this->rollout_workspace_.reset();
   if (weight_stats_d_ || weight_stats_h_ || rollout_crash_status_d_ || raw_rollout_costs_d_)
     gpuAssert(cudaStreamSynchronize(this->stream_), __FILE__, __LINE__, false);
   cudaFreeNoThrow(weight_stats_d_);
@@ -481,9 +482,13 @@ VANILLA_MPPI_TEMPLATE
 void VanillaMPPI::allocateCUDAMemory()
 {
   PARENT_CLASS::allocateCUDAMemoryHelper();
-  this->rollout_workspace_.reserve(NUM_ROLLOUTS, MAX_TIMESTEPS, DYN_T::STATE_DIM,
-                                  mppi::kernels::kTimePipelineChunks, this->stream_,
-                                  mppi::kernels::CompactCostOutputs<COST_T>::kWords);
+  if constexpr (mppi::kernels::FlatCostCompatibility<COST_T, SAMPLING_T>::available)
+  {
+    constexpr bool pipeline = mppi::kernels::PipelineCompatibility<DYN_T, COST_T, SAMPLING_T>::available;
+    this->rollout_workspace_.reserve(NUM_ROLLOUTS, MAX_TIMESTEPS, pipeline ? DYN_T::STATE_DIM : 0,
+                                    pipeline ? mppi::kernels::kTimePipelineChunks : 0, this->stream_,
+                                    pipeline ? mppi::kernels::CompactCostOutputs<COST_T>::kWords : 0);
+  }
   ensureWeightStatsCapacity(std::max(1, this->getNumIters()));
   HANDLE_ERROR(cudaMalloc((void**)&rollout_crash_status_d_, NUM_ROLLOUTS * sizeof(int)));
   HANDLE_ERROR(cudaMalloc((void**)&raw_rollout_costs_d_, NUM_ROLLOUTS * sizeof(float)));

@@ -243,6 +243,7 @@ public:
    */
   virtual ~Controller()
   {
+    rollout_workspace_.reset();
     // Drain both consumers before releasing dependencies and asynchronous-copy sources.
     if (gen_owner_)
       gpuAssert(cudaStreamSynchronize(stream_), __FILE__, __LINE__, false);

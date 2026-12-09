@@ -193,17 +193,6 @@ __device__ void computeAndSaveCost(int num_rollouts, int num_timesteps, int glob
                                    float running_cost, float* theta_c, float* cost_rollouts_device);
 
 /**
- * @brief conduct a warp reduction of addition s[tid * stride] += s[(tid + BLOCKSIZE) * stride]
- *
- * @tparam BLOCKSIZE - how many threads are doing the reduction
- * @param sdata - float array to do the reduction on
- * @param tid - current thread index
- * @param stride - how spaced out the summations should be
- *
- * @return
- */
-
-/**
  * @brief conduct a sum of floats in array through a GPU reduction algorithm
  *
  * @param running_cost - array of floats to be summed

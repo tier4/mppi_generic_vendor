@@ -387,8 +387,8 @@ __global__ void rolloutCostKernel(const COST_T* __restrict__ costs, SAMPLING_T* 
  * step threads each evaluate one rollout's terminal cost, so it no longer diverges the warps of the
  * last timesteps. Each thread loads its outputs before the block copies the cost parameters, so the
  * loads are in flight during the copy. __launch_bounds__ lifts the package-wide --maxrregcount=64
- * (the cost spilled at 64) to 80 registers; shared memory already limits the kernel to six
- * 128-thread blocks per SM, so the extra registers cost no occupancy.
+ * in the original measured configuration. Register allocation, spills and occupancy depend
+ * on the compiler, target GPU and cost specialization; verify them for each deployment.
  */
 template <class COST_T, class SAMPLING_T, bool COMPACT>
 __global__ void __launch_bounds__(256, 3)
@@ -1820,6 +1820,13 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   }
   const bool time_pipelined = pipeline_supported && (optimizations & kTimePipeline) != 0 &&
                               (optimizations & kRegisterDynamics) != 0;
+  // Rebind/grow before launching anything that can consume prior controls or outputs.
+  if (flat_cost)
+  {
+    workspace->reserve(num_rollouts, num_timesteps, time_pipelined ? DYN_T::STATE_DIM : 0,
+                       time_pipelined ? kTimePipelineChunks : 0, stream,
+                       time_pipelined ? CompactCostOutputs<COST_T>::kWords : 0);
+  }
   RolloutDispatch dispatch;
   dispatch.requested = optimizations;
   dispatch.effective = flat_cost ? kFlatCost | (optimizations & kDenseTerminalCost) : 0;
@@ -1873,9 +1880,6 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
     if (flat_cost)
     {
       auto& scratch = *workspace;
-      scratch.reserve(num_rollouts, num_timesteps, time_pipelined ? DYN_T::STATE_DIM : 0,
-                      time_pipelined ? kTimePipelineChunks : 0, stream,
-                      time_pipelined ? CompactCostOutputs<COST_T>::kWords : 0);
       const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
       const auto launch_flat = [&](auto kernel, int t_begin, int t_end) {
         std::optional<mppi::instrumentation::ScopedNvtxRange> range;
