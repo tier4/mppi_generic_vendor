@@ -1,3 +1,4 @@
+#include <optional>
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -1877,6 +1878,9 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                       time_pipelined ? CompactCostOutputs<COST_T>::kWords : 0);
       const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
       const auto launch_flat = [&](auto kernel, int t_begin, int t_end) {
+        std::optional<mppi::instrumentation::ScopedNvtxRange> range;
+        if (record_phases && time_pipelined)
+          range.emplace("MPPI/rollout_cost_chunk", mppi::instrumentation::NvtxColor::ROLLOUT, stream);
         dim3 block(128, 1, 1);
         const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
         const long long threads = static_cast<long long>(num_rollouts) * (t_end - t_begin) +
@@ -1903,22 +1907,32 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
           for (int t0 = 0, k = 0; t0 < num_timesteps; t0 += len, ++k)
           {
             const int t1 = std::min(num_timesteps, t0 + len);
-            if (!CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, t0, t1, init_x_d,
-                                        scratch.state_d, scratch.compact_d, true, scratch.dynamics_stream))
             {
-              throw std::runtime_error("kTimePipeline: the custom dynamics refused a time chunk");
+              std::optional<mppi::instrumentation::ScopedNvtxRange> range;
+              if (record_phases)
+                range.emplace("MPPI/rollout_dynamics_chunk", mppi::instrumentation::NvtxColor::ROLLOUT,
+                              scratch.dynamics_stream);
+              if (!CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, t0, t1, init_x_d,
+                                          scratch.state_d, scratch.compact_d, true, scratch.dynamics_stream))
+                throw std::runtime_error("Pipeline preflight contract violated");
+              HANDLE_ERROR(cudaGetLastError());
             }
-            HANDLE_ERROR(cudaGetLastError());
             HANDLE_ERROR(cudaEventRecord(scratch.chunk_events[k], scratch.dynamics_stream));
             HANDLE_ERROR(cudaStreamWaitEvent(stream, scratch.chunk_events[k], 0));
             launch_flat(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, t0, t1);
           }
+          std::optional<mppi::instrumentation::ScopedNvtxRange> range;
+          if (record_phases)
+            range.emplace("MPPI/rollout_output_expansion", mppi::instrumentation::NvtxColor::ROLLOUT, stream);
           const size_t count = static_cast<size_t>(num_rollouts) * num_timesteps;
           expandCompactOutputs<COST_T><<<(count + 127) / 128, 128, 0, stream>>>(
               scratch.compact_d, y_d, count);
           HANDLE_ERROR(cudaGetLastError());
         }
       }
+      std::optional<mppi::instrumentation::ScopedNvtxRange> reduction_range;
+      if (record_phases && time_pipelined)
+        reduction_range.emplace("MPPI/rollout_cost_reduction", mppi::instrumentation::NvtxColor::REDUCTION, stream);
       rolloutCostFlatReduceKernel<<<num_rollouts, num_timesteps, sizeof(float) * num_timesteps, stream>>>(
           num_timesteps, num_rollouts, scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d,
           trajectory_costs, rollout_crash_status_d);
@@ -1934,7 +1948,15 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   };
   // Nested ranges use the launch stream and end before the optional completion wait. Keeping
   // them opt-in also excludes startup kernel-selection trials from optimizer iteration counts.
-  if (record_phases)
+  if (record_phases && time_pipelined)
+  {
+    // Inclusive main-stream elapsed time includes waits for the side stream. Chunk times
+    // describe actual kernels on their respective streams and must not be added to this total.
+    mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_pipeline",
+                                                mppi::instrumentation::NvtxColor::ROLLOUT, stream);
+    launch_cost();
+  }
+  else if (record_phases)
   {
     {
       mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_dynamics", mppi::instrumentation::NvtxColor::ROLLOUT,
