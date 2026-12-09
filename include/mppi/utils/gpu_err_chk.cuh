@@ -138,7 +138,7 @@ inline void __cudaCheckError(const char* file, const int line)
   }
 }
 
-inline const char* cufftGetErrorString(cufftResult& code)
+inline const char* cufftGetErrorString(cufftResult code)
 {
   // Codes from https://docs.nvidia.com/cuda/cufft/index.html#cufftresult
   switch (code)
