@@ -328,6 +328,7 @@ namespace
 {
 struct WeightResult
 {
+  bool used_staging = false;
   std::vector<float> weights;
   mppi::kernels::CostWeightStats stats;
 };
@@ -349,7 +350,7 @@ WeightResult safeWeights(const std::vector<float>& costs, const std::vector<int>
     HANDLE_ERROR(cudaMemcpy(unsafe_d, unsafe.data(), unsafe.size() * sizeof(int), cudaMemcpyHostToDevice));
   }
   mppi::kernels::launchMinMaxWeightKernel(static_cast<int>(costs.size()), 256, costs_d, unsafe_d, 1.0F / lambda,
-                                          percentile, 1.0E-6F, stats_d, nullptr, true);
+                                          percentile, 1.0E-6F, stats_d, nullptr, true, &result.used_staging);
   HANDLE_ERROR(cudaMemcpy(result.weights.data(), costs_d, costs.size() * sizeof(float), cudaMemcpyDeviceToHost));
   HANDLE_ERROR(cudaMemcpy(&result.stats, stats_d, sizeof(result.stats), cudaMemcpyDeviceToHost));
   HANDLE_ERROR(cudaFree(stats_d));
@@ -650,9 +651,9 @@ TEST_F(NormExpKernel, comparisonTestHostvsDeviceBaselineNormalizerCalculation)
 
 TEST_F(NormExpKernel, StagedAndFallbackWeightsPreserveRawStatistics)
 {
-  for (int count : {17, 257, 16384, 65536})
+  for (int count : { 17, 257, 16384, 65536 })
   {
-    for (bool all_unsafe : {false, true})
+    for (bool all_unsafe : { false, true })
     {
       std::vector<float> costs(count);
       std::vector<int> flags(count);
@@ -665,6 +666,9 @@ TEST_F(NormExpKernel, StagedAndFallbackWeightsPreserveRawStatistics)
       const auto reference = safeWeights(costs, flags);
       mppi::kernels::setGpuOptimizations(mppi::kernels::kStagedMinMaxWeight);
       const auto fast = safeWeights(costs, flags);
+      EXPECT_FALSE(reference.used_staging);
+      EXPECT_EQ(fast.used_staging, mppi::kernels::supportsKernelLaunch(
+        mppi::kernels::minMaxWeightKernel<true>, 1024, 256U * 32U + count * 5U));
       ASSERT_EQ(reference.weights.size(), fast.weights.size());
       EXPECT_EQ(std::memcmp(reference.weights.data(), fast.weights.data(), count * sizeof(float)), 0);
       // Compare members rather than object padding.

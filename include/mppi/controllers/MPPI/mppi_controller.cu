@@ -136,7 +136,8 @@ void VanillaMPPI::chooseAppropriateKernel()
         this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
         this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
         this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, true,
-        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_, &this->rollout_workspace_, rollout_optimization_mask_);
+        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_, &this->rollout_workspace_,
+        rollout_optimization_mask_);
   }
   auto end_split_kernel_time = std::chrono::steady_clock::now();
 
@@ -301,7 +302,8 @@ void VanillaMPPI::computeControl(const Eigen::Ref<const state_array>& state, int
             this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
             this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
             this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, false,
-            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_, &this->rollout_workspace_, rollout_optimization_mask_);
+            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_,
+            &this->rollout_workspace_, rollout_optimization_mask_);
       }
       else if (this->getKernelChoiceAsEnum() == kernelType::USE_SINGLE_KERNEL)
       {
@@ -486,8 +488,8 @@ void VanillaMPPI::allocateCUDAMemory()
   {
     constexpr bool pipeline = mppi::kernels::PipelineCompatibility<DYN_T, COST_T, SAMPLING_T>::available;
     this->rollout_workspace_.reserve(NUM_ROLLOUTS, MAX_TIMESTEPS, pipeline ? DYN_T::STATE_DIM : 0,
-                                    pipeline ? mppi::kernels::kTimePipelineChunks : 0, this->stream_,
-                                    pipeline ? mppi::kernels::CompactCostOutputs<COST_T>::kWords : 0);
+                                     pipeline ? mppi::kernels::kTimePipelineChunks : 0, this->stream_,
+                                     pipeline ? mppi::kernels::CompactCostOutputs<COST_T>::kWords : 0);
   }
   ensureWeightStatsCapacity(std::max(1, this->getNumIters()));
   HANDLE_ERROR(cudaMalloc((void**)&rollout_crash_status_d_, NUM_ROLLOUTS * sizeof(int)));

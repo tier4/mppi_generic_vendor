@@ -514,8 +514,7 @@ __global__ void expandCompactOutputs(const float* compact, float* full, size_t c
 {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count)
-    CompactCostOutputs<COST_T>::expand(compact + i * CompactCostOutputs<COST_T>::kWords,
-                                       full + i * COST_T::OUTPUT_DIM);
+    CompactCostOutputs<COST_T>::expand(compact + i * CompactCostOutputs<COST_T>::kWords, full + i * COST_T::OUTPUT_DIM);
 }
 
 template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT>
@@ -1783,7 +1782,8 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                               const int num_rollouts, float lambda, float alpha, float* __restrict__ init_x_d,
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize,
-                              int* __restrict__ rollout_crash_status_d, bool record_phases, bool cooperative_output, FlatCostScratch* workspace, unsigned allowed_optimizations)
+                              int* __restrict__ rollout_crash_status_d, bool record_phases, bool cooperative_output,
+                              FlatCostScratch* workspace, unsigned allowed_optimizations)
 {
   if (dimDynBlock.x == 0)
   {
@@ -1800,26 +1800,30 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   const unsigned optimizations = gpuOptimizations() & allowed_optimizations;
   dim3 flat_block(128, 1, 1);
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
-  const bool flat_cost = FlatCostCompatibility<COST_T, SAMPLING_T>::available && workspace != nullptr && (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
-                         sampling->getNumDistributions() == 1 &&
-                         dimCostBlock.x == static_cast<unsigned>(num_timesteps) &&
-                         supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, false>, 128,
+  const bool flat_cost =
+      FlatCostCompatibility<COST_T, SAMPLING_T>::available && workspace != nullptr &&
+      (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
+      sampling->getNumDistributions() == 1 && dimCostBlock.x == static_cast<unsigned>(num_timesteps) &&
+      supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, false>, 128,
                            calcRolloutCostKernelSharedMemSize(costs, sampling, flat_block)) &&
-                         supportsKernelLaunch(rolloutCostFlatReduceKernel, num_timesteps,
-                                              sizeof(float) * num_timesteps);
+      supportsKernelLaunch(rolloutCostFlatReduceKernel, num_timesteps, sizeof(float) * num_timesteps);
   // kTimePipeline: the custom dynamics run in time chunks on a high-priority side stream and write the
   // cost's compact outputs; the cost of chunk k (launch stream) overlaps the dynamics of chunk k + 1.
   using Pipeline = PipelineCompatibility<DYN_T, COST_T, SAMPLING_T>;
-  constexpr bool can_pipeline = Pipeline::available && CustomDynamics::available && CompactCostOutputs<COST_T>::kWords > 0;
+  constexpr bool can_pipeline =
+      Pipeline::available && CustomDynamics::available && CompactCostOutputs<COST_T>::kWords > 0;
   bool pipeline_supported = false;
   if constexpr (can_pipeline)
   {
-    pipeline_supported = flat_cost && Pipeline::supports(dynamics, sampling, num_timesteps, num_rollouts) &&
-      supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, 128,
-                           calcRolloutCostKernelSharedMemSize(costs, sampling, flat_block));
+    pipeline_supported = flat_cost && (optimizations & kTimePipeline) != 0 &&
+                         (optimizations & kRegisterDynamics) != 0 &&
+                         Pipeline::supports(dynamics, sampling, num_timesteps, num_rollouts) &&
+                         supportsKernelLaunch(expandCompactOutputs<COST_T>, 128, 0) &&
+                         supportsKernelLaunch(rolloutCostFlatKernel<COST_T, SAMPLING_T, true>, 128,
+                                              calcRolloutCostKernelSharedMemSize(costs, sampling, flat_block));
   }
-  const bool time_pipelined = pipeline_supported && (optimizations & kTimePipeline) != 0 &&
-                              (optimizations & kRegisterDynamics) != 0;
+  const bool time_pipelined =
+      pipeline_supported && (optimizations & kTimePipeline) != 0 && (optimizations & kRegisterDynamics) != 0;
   // Rebind/grow before launching anything that can consume prior controls or outputs.
   if (flat_cost)
   {
@@ -1890,9 +1894,9 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
         const long long threads = static_cast<long long>(num_rollouts) * (t_end - t_begin) +
                                   (dense_terminal && t_end == num_timesteps ? num_rollouts : 0);
         kernel<<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
-            costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, time_pipelined ? scratch.compact_d : y_d,
-            scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, t_begin, t_end - t_begin,
-            dense_terminal);
+            costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha,
+            time_pipelined ? scratch.compact_d : y_d, scratch.step_cost_d, scratch.step_status_d,
+            scratch.terminal_cost_d, t_begin, t_end - t_begin, dense_terminal);
         HANDLE_ERROR(cudaGetLastError());
       };
       if (!time_pipelined)
@@ -1929,8 +1933,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
           if (record_phases)
             range.emplace("MPPI/rollout_output_expansion", mppi::instrumentation::NvtxColor::ROLLOUT, stream);
           const size_t count = static_cast<size_t>(num_rollouts) * num_timesteps;
-          expandCompactOutputs<COST_T><<<(count + 127) / 128, 128, 0, stream>>>(
-              scratch.compact_d, y_d, count);
+          expandCompactOutputs<COST_T><<<(count + 127) / 128, 128, 0, stream>>>(scratch.compact_d, y_d, count);
           HANDLE_ERROR(cudaGetLastError());
         }
       }
@@ -1956,8 +1959,8 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   {
     // Inclusive main-stream elapsed time includes waits for the side stream. Chunk times
     // describe actual kernels on their respective streams and must not be added to this total.
-    mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_pipeline",
-                                                mppi::instrumentation::NvtxColor::ROLLOUT, stream);
+    mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_pipeline", mppi::instrumentation::NvtxColor::ROLLOUT,
+                                                 stream);
     launch_cost();
   }
   else if (record_phases)
@@ -2127,9 +2130,9 @@ void launchNormExpKernel(int num_rollouts, int blocksize_x, float* trajectory_co
 }
 
 void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajectory_costs_d,
-                              const int* rollout_crash_status_d, float lambda_inv,
-                              float normalization_percentile, float range_epsilon,
-                              CostWeightStats* stats_d, cudaStream_t stream, bool synchronize, bool* used_staging)
+                              const int* rollout_crash_status_d, float lambda_inv, float normalization_percentile,
+                              float range_epsilon, CostWeightStats* stats_d, cudaStream_t stream, bool synchronize,
+                              bool* used_staging)
 {
   int threads = 1;
   int requested_threads = blocksize_x;
@@ -2155,7 +2158,8 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
   const size_t staged_bytes = shared_bytes + static_cast<size_t>(num_rollouts) * (sizeof(float) + 1U);
   const bool staged = (gpuOptimizations() & kStagedMinMaxWeight) != 0 &&
                       supportsKernelLaunch(minMaxWeightKernel<true>, 1024, staged_bytes);
-  if (used_staging) *used_staging = staged;
+  if (used_staging)
+    *used_staging = staged;
   if (staged)
   {
     minMaxWeightKernel<true><<<1, 1024, staged_bytes, stream>>>(num_rollouts, threads, trajectory_costs_d,

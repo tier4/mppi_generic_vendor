@@ -21,10 +21,11 @@ inline bool supportsKernelLaunch(Kernel kernel, int threads, size_t dynamic_byte
   static std::map<Key, bool> cache;
   int device = 0;
   HANDLE_ERROR(cudaGetDevice(&device));
-  const Key key{reinterpret_cast<const void*>(kernel), device, threads, dynamic_bytes};
+  const Key key{ reinterpret_cast<const void*>(kernel), device, threads, dynamic_bytes };
   const std::lock_guard<std::mutex> lock(mutex);
   const auto found = cache.find(key);
-  if (found != cache.end()) return found->second;
+  if (found != cache.end())
+    return found->second;
   cudaDeviceProp prop{};
   cudaFuncAttributes attr{};
   HANDLE_ERROR(cudaGetDeviceProperties(&prop, device));
@@ -35,16 +36,18 @@ inline bool supportsKernelLaunch(Kernel kernel, int threads, size_t dynamic_byte
   if (supported && dynamic_bytes + attr.sharedSizeBytes > prop.sharedMemPerBlock)
   {
     const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(limit - attr.sharedSizeBytes));
+                                             static_cast<int>(limit - attr.sharedSizeBytes));
     supported = status == cudaSuccess;
-    if (!supported) cudaGetLastError();
+    if (!supported)
+      cudaGetLastError();
   }
   if (supported)
   {
     int blocks = 0;
     const auto status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, dynamic_bytes);
     supported = status == cudaSuccess && blocks > 0;
-    if (status != cudaSuccess) cudaGetLastError();
+    if (status != cudaSuccess)
+      cudaGetLastError();
   }
   cache.emplace(key, supported);
   return supported;

@@ -2,10 +2,10 @@
 /**
  * GPU fast paths of the split rollout and the colored-noise sampler.
  *
- * Every path computes bitwise the same results as the code it replaces, and all of them are on by
- * default. The original kernels stay as the reference implementation: they run whenever a path's
- * preconditions do not hold, and tests select them with setGpuOptimizations() to check that the
- * fast paths match them bit for bit. Applications keep the default.
+ * All paths are requested by default. Effective dispatch also requires compatible model/cost/
+ * sampler contracts, supported compiler arithmetic and sufficient kernel/device resources.
+ * The reference kernels run when those conditions are not met. Exactness is relative to the
+ * supported arithmetic contract, not a promise for arbitrary compiler flags or geometry.
  */
 
 // NVCC exposes no reliable macro for --fmad/--prec-div. The embedding build must
@@ -71,10 +71,17 @@ inline unsigned gpuOptimizations()
 class ScopedGpuOptimizations
 {
 public:
-  explicit ScopedGpuOptimizations(unsigned mask) : previous_(gpuOptimizations()) { setGpuOptimizations(mask); }
-  ~ScopedGpuOptimizations() { setGpuOptimizations(previous_); }
+  explicit ScopedGpuOptimizations(unsigned mask) : previous_(gpuOptimizations())
+  {
+    setGpuOptimizations(mask);
+  }
+  ~ScopedGpuOptimizations()
+  {
+    setGpuOptimizations(previous_);
+  }
   ScopedGpuOptimizations(const ScopedGpuOptimizations&) = delete;
   ScopedGpuOptimizations& operator=(const ScopedGpuOptimizations&) = delete;
+
 private:
   unsigned previous_;
 };

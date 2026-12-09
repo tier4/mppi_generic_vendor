@@ -336,9 +336,8 @@ void launchNormExpKernel(int num_rollouts, int blocksize_x, float* trajectory_co
  * and compute the weight, raw-cost, and rollout-safety statistics in one kernel launch.
  */
 void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajectory_costs_d,
-                              const int* rollout_crash_status_d, float lambda_inv,
-                              float normalization_percentile, float range_epsilon,
-                              CostWeightStats* stats_d, cudaStream_t stream,
+                              const int* rollout_crash_status_d, float lambda_inv, float normalization_percentile,
+                              float range_epsilon, CostWeightStats* stats_d, cudaStream_t stream,
                               bool synchronize = true, bool* used_staging = nullptr);
 
 template <int NUM_ROLLOUTS>

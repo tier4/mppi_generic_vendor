@@ -43,24 +43,34 @@ struct FlatCostScratch
   FlatCostScratch() = default;
   FlatCostScratch(const FlatCostScratch&) = delete;
   FlatCostScratch& operator=(const FlatCostScratch&) = delete;
-  ~FlatCostScratch() noexcept { reset(); }
+  ~FlatCostScratch() noexcept
+  {
+    reset();
+  }
 
   void reset() noexcept
   {
-    if (device < 0) return;
+    if (device < 0)
+      return;
     int previous = -1;
-    if (cudaGetDevice(&previous) != cudaSuccess) return;
-    if (previous != device && cudaSetDevice(device) != cudaSuccess) return;
+    if (cudaGetDevice(&previous) != cudaSuccess)
+      return;
+    if (previous != device && cudaSetDevice(device) != cudaSuccess)
+      return;
     cudaStreamSynchronize(owner_stream);
-    if (dynamics_stream) cudaStreamSynchronize(dynamics_stream);
+    if (dynamics_stream)
+      cudaStreamSynchronize(dynamics_stream);
     cudaFree(step_cost_d);
     cudaFree(step_status_d);
     cudaFree(terminal_cost_d);
     cudaFree(state_d);
     cudaFree(compact_d);
-    for (auto event : chunk_events) cudaEventDestroy(event);
-    if (start_event) cudaEventDestroy(start_event);
-    if (dynamics_stream) cudaStreamDestroy(dynamics_stream);
+    for (auto event : chunk_events)
+      cudaEventDestroy(event);
+    if (start_event)
+      cudaEventDestroy(start_event);
+    if (dynamics_stream)
+      cudaStreamDestroy(dynamics_stream);
     step_cost_d = terminal_cost_d = state_d = nullptr;
     step_status_d = nullptr;
     compact_d = nullptr;
@@ -71,7 +81,8 @@ struct FlatCostScratch
     dynamics_stream = nullptr;
     start_event = nullptr;
     device = -1;
-    if (previous >= 0) cudaSetDevice(previous);
+    if (previous >= 0)
+      cudaSetDevice(previous);
   }
 
   void swap(FlatCostScratch& other) noexcept
@@ -108,7 +119,8 @@ struct FlatCostScratch
       if (owner_stream != stream)
       {
         HANDLE_ERROR(cudaStreamSynchronize(owner_stream));
-        if (dynamics_stream) HANDLE_ERROR(cudaStreamSynchronize(dynamics_stream));
+        if (dynamics_stream)
+          HANDLE_ERROR(cudaStreamSynchronize(dynamics_stream));
         owner_stream = stream;
       }
       return;
