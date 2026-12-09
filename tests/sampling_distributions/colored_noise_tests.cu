@@ -6,6 +6,7 @@
 #include <mppi/sampling_distributions/colored_noise/colored_noise.cuh>
 
 #include <numeric>
+#include <cstring>
 #include "gtest/gtest.h"
 
 void assert_float_rel_near(const float known, const float compute, float rel_err)
@@ -394,4 +395,31 @@ TEST(ColoredNoise, DISABLED_checkMultiNoise)
       }
     }
   }
+}
+
+TYPED_TEST(TestNoise, RequestedFastPathsMatchReferenceSamplesAndMathFallback)
+{
+  const int count = this->NUM_ROLLOUTS * this->NUM_TIMESTEPS * this->CONTROL_DIM;
+  std::vector<float> mean(this->NUM_TIMESTEPS * this->CONTROL_DIM);
+  for (size_t i = 0; i < mean.size(); ++i) mean[i] = (static_cast<int>(i % 17) - 8) * 0.125F;
+  this->sampler->copyImportanceSamplerToDevice(mean.data(), 0, true);
+  auto params = this->sampler->getParams();
+  params.offset_decay_rate = 0.75F;
+  params.pure_noise_trajectories_percentage = 0.2F;
+  this->sampler->setParams(params);
+  const mppi::kernels::ScopedGpuOptimizations restore(0);
+  std::vector<float> reference(count), fast(count);
+  for (unsigned mask : {0U, mppi::kernels::kAllGpuOptimizations})
+  {
+    mppi::kernels::setGpuOptimizations(mask);
+    HANDLE_CURAND_ERROR(curandSetPseudoRandomGeneratorSeed(*this->gen, 42));
+    HANDLE_CURAND_ERROR(curandSetGeneratorOffset(*this->gen, 0));
+    this->sampler->generateSamples(3, 1, *this->gen, true);
+    auto& output = mask == 0 ? reference : fast;
+    HANDLE_ERROR(cudaMemcpy(output.data(), this->sampler->getControlSample(0, 0, 0),
+                            count * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool fused = (this->sampler->getEffectiveGpuOptimizations() & mppi::kernels::kFusedNoiseControls) != 0;
+    EXPECT_EQ(fused, mask != 0 && MPPI_FUSED_NOISE_PRECISE_MATH && this->CONTROL_DIM == 2);
+  }
+  EXPECT_EQ(std::memcmp(reference.data(), fast.data(), count * sizeof(float)), 0);
 }

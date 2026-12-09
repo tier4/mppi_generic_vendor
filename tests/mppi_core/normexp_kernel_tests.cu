@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -645,4 +646,48 @@ TEST_F(NormExpKernel, comparisonTestHostvsDeviceBaselineNormalizerCalculation)
   }
   ASSERT_FLOAT_EQ(device_components.x, host_components.x);
   ASSERT_FLOAT_EQ(device_components.y, host_components.y);
+}
+
+TEST_F(NormExpKernel, StagedAndFallbackWeightsPreserveRawStatistics)
+{
+  for (int count : {17, 257, 16384, 65536})
+  {
+    for (bool all_unsafe : {false, true})
+    {
+      std::vector<float> costs(count);
+      std::vector<int> flags(count);
+      for (int i = 0; i < count; ++i)
+      {
+        costs[i] = i % 23 == 0 ? std::numeric_limits<float>::quiet_NaN() : (i % 31) * 0.25F;
+        flags[i] = all_unsafe || i % 7 == 0 ? mppi::safety::event(2, i % 80, i % 10) : 0;
+      }
+      mppi::kernels::ScopedGpuOptimizations restore(0);
+      const auto reference = safeWeights(costs, flags);
+      mppi::kernels::setGpuOptimizations(mppi::kernels::kStagedMinMaxWeight);
+      const auto fast = safeWeights(costs, flags);
+      ASSERT_EQ(reference.weights.size(), fast.weights.size());
+      EXPECT_EQ(std::memcmp(reference.weights.data(), fast.weights.data(), count * sizeof(float)), 0);
+      // Compare members rather than object padding.
+#define EXPECT_STAT(member) EXPECT_EQ(reference.stats.member, fast.stats.member)
+      EXPECT_STAT(rollout_min_cost);
+      EXPECT_STAT(min_cost);
+      EXPECT_STAT(max_cost);
+      EXPECT_STAT(normalization_upper_cost);
+      EXPECT_STAT(normalizer);
+      EXPECT_STAT(squared_weight_sum);
+      EXPECT_STAT(effective_sample_size);
+      EXPECT_STAT(raw_cost_sum);
+      EXPECT_STAT(raw_cost_squared_sum);
+      EXPECT_STAT(unsafe_rollout_fraction);
+      EXPECT_STAT(unsafe_count);
+      EXPECT_STAT(lateral_violation_count);
+      EXPECT_STAT(obstacle_violation_count);
+      EXPECT_STAT(road_border_violation_count);
+      EXPECT_STAT(first_violation_status);
+      EXPECT_STAT(finite_count);
+      EXPECT_STAT(eligible_count);
+      EXPECT_STAT(minimum_cost_count);
+#undef EXPECT_STAT
+    }
+  }
 }

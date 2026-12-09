@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include <mppi/core/mppi_common.cuh>
+#include <mppi/cost_functions/cartpole/cartpole_quadratic_cost.cuh>
+#include <mppi/sampling_distributions/gaussian/gaussian.cuh>
 #include <cstring>
 #include <vector>
 
@@ -69,6 +71,58 @@ TEST_F(RolloutWorkspace, IndependentStreamsAndCapacityChanges)
   EXPECT_EQ(a.step_cost_d, nullptr);
   a.reserve(1, 1, 1, 1, first.value, 1);
   EXPECT_NE(a.step_cost_d, nullptr);
+}
+
+TEST_F(RolloutWorkspace, FlatIntermediateCostsAndDenseTerminalMatchReference)
+{
+  using Sampler = mppi::sampling_distributions::GaussianDistribution<CartpoleDynamicsParams>;
+  constexpr int count = 17, horizon = 32;
+  CartpoleQuadraticCost cost;
+  auto params = cost.getParams();
+  for (float& value : params.desired_terminal_state) value = 0.0F;
+  params.cart_position_coeff = 1.0F;
+  params.terminal_cost_coeff = 2.0F;
+  cost.setParams(params);
+  cost.GPUSetup();
+  Sampler sampler(typename Sampler::SAMPLING_PARAMS_T(count, horizon, 1));
+  sampler.GPUSetup();
+  std::vector<float> means(horizon, 0.0F), controls(count * horizon, 0.0F);
+  sampler.copyImportanceSamplerToDevice(means.data(), 0, true);
+  HANDLE_ERROR(cudaMemcpy(sampler.getControlSample(0, 0, 0), controls.data(),
+                          controls.size() * sizeof(float), cudaMemcpyHostToDevice));
+  mppi::kernels::FlatCostScratch buffers;
+  buffers.reserve(count, horizon, 0, 0, nullptr, 4);
+  std::vector<float> outputs(count * horizon * 4, 0.0F);
+  for (int i = 0; i < count * horizon; ++i) outputs[4 * i] = (i % 13 - 6) * 0.125F;
+  HANDLE_ERROR(cudaMemcpy(buffers.compact_d, outputs.data(), outputs.size() * sizeof(float), cudaMemcpyHostToDevice));
+  dim3 block(128, 1, 1);
+  const auto shared = mppi::kernels::calcRolloutCostKernelSharedMemSize(&cost, &sampler, block);
+  ASSERT_TRUE(mppi::kernels::supportsKernelLaunch(
+    mppi::kernels::rolloutCostFlatKernel<CartpoleQuadraticCost, Sampler, false>, 128, shared));
+  for (bool dense : {false, true})
+  {
+    const int threads = count * horizon + (dense ? count : 0);
+    mppi::kernels::rolloutCostFlatKernel<CartpoleQuadraticCost, Sampler, false>
+      <<<(threads + 127) / 128, block, shared>>>(cost.cost_d_, sampler.sampling_d_, 0.1F,
+        horizon, count, 0.0F, 0.0F, buffers.compact_d, buffers.step_cost_d, buffers.step_status_d,
+        buffers.terminal_cost_d, 0, horizon, dense);
+    HANDLE_ERROR(cudaGetLastError());
+    std::vector<float> steps(count * horizon), terminal(count);
+    std::vector<int> status(count * horizon);
+    HANDLE_ERROR(cudaMemcpy(steps.data(), buffers.step_cost_d, steps.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    HANDLE_ERROR(cudaMemcpy(terminal.data(), buffers.terminal_cost_d, terminal.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    HANDLE_ERROR(cudaMemcpy(status.data(), buffers.step_status_d, status.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < count * horizon; ++i)
+    {
+      EXPECT_EQ(steps[i], outputs[4 * i] * outputs[4 * i]);
+      EXPECT_EQ(status[i], 0);
+    }
+    for (int r = 0; r < count; ++r)
+    {
+      const float last = outputs[4 * ((r + 1) * horizon - 1)];
+      EXPECT_EQ(terminal[r], 2.0F * last * last);
+    }
+  }
 }
 
 TEST_F(RolloutWorkspace, RejectsWrongDeviceAndRestoresDeviceOnCleanup)
