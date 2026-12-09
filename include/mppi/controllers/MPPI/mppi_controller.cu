@@ -134,7 +134,7 @@ void VanillaMPPI::chooseAppropriateKernel()
         this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
         this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
         this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, true,
-        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_);
+        rollout_crash_status_d_, false, cooperative_dynamics_output_stores_, &this->rollout_workspace_);
   }
   auto end_split_kernel_time = std::chrono::steady_clock::now();
 
@@ -298,7 +298,7 @@ void VanillaMPPI::computeControl(const Eigen::Ref<const state_array>& state, int
             this->model_, this->cost_, this->sampler_, this->getDt(), this->getNumTimesteps(), NUM_ROLLOUTS,
             this->getLambda(), this->getAlpha(), this->initial_state_d_, this->output_d_, this->trajectory_costs_d_,
             this->params_.dynamics_rollout_dim_, this->params_.cost_rollout_dim_, this->stream_, false,
-            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_);
+            rollout_crash_status_d_, /*record_phases=*/true, cooperative_dynamics_output_stores_, &this->rollout_workspace_);
       }
       else if (this->getKernelChoiceAsEnum() == kernelType::USE_SINGLE_KERNEL)
       {
@@ -479,6 +479,8 @@ VANILLA_MPPI_TEMPLATE
 void VanillaMPPI::allocateCUDAMemory()
 {
   PARENT_CLASS::allocateCUDAMemoryHelper();
+  this->rollout_workspace_.reserve(NUM_ROLLOUTS, MAX_TIMESTEPS, DYN_T::STATE_DIM,
+                                  mppi::kernels::kTimePipelineChunks, this->stream_);
   ensureWeightStatsCapacity(std::max(1, this->getNumIters()));
   HANDLE_ERROR(cudaMalloc((void**)&rollout_crash_status_d_, NUM_ROLLOUTS * sizeof(int)));
   HANDLE_ERROR(cudaMalloc((void**)&raw_rollout_costs_d_, NUM_ROLLOUTS * sizeof(float)));

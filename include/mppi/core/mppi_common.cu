@@ -507,55 +507,6 @@ __global__ void rolloutCostFlatReduceKernel(const int num_timesteps, const int n
   }
 }
 
-/** Device scratch of the flat cost path and the side stream / events of kTimePipeline; grows on demand. */
-struct FlatCostScratch
-{
-  float* step_cost_d = nullptr;
-  int* step_status_d = nullptr;
-  float* terminal_cost_d = nullptr;
-  float* state_d = nullptr;
-  long long steps = 0;
-  int rollouts = 0;
-  cudaStream_t dynamics_stream = nullptr;
-  cudaEvent_t start_event = nullptr;
-  std::vector<cudaEvent_t> chunk_events;
-
-  void reserve(int num_rollouts, int num_timesteps, int state_dim, int chunks)
-  {
-    const long long total = static_cast<long long>(num_rollouts) * num_timesteps;
-    if (total > steps || num_rollouts > rollouts)
-    {
-      HANDLE_ERROR(cudaFree(step_cost_d));
-      HANDLE_ERROR(cudaFree(step_status_d));
-      HANDLE_ERROR(cudaFree(terminal_cost_d));
-      HANDLE_ERROR(cudaMalloc(&step_cost_d, sizeof(float) * total));
-      HANDLE_ERROR(cudaMalloc(&step_status_d, sizeof(int) * total));
-      HANDLE_ERROR(cudaMalloc(&terminal_cost_d, sizeof(float) * num_rollouts));
-      HANDLE_ERROR(cudaFree(state_d));
-      state_d = nullptr;
-      steps = total;
-      rollouts = num_rollouts;
-    }
-    if (state_dim > 0 && state_d == nullptr)
-    {
-      HANDLE_ERROR(cudaMalloc(&state_d, sizeof(float) * state_dim * rollouts));
-    }
-    if (chunks > 0 && dynamics_stream == nullptr)
-    {
-      int least = 0, greatest = 0;
-      HANDLE_ERROR(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-      HANDLE_ERROR(cudaStreamCreateWithPriority(&dynamics_stream, cudaStreamNonBlocking, greatest));
-      HANDLE_ERROR(cudaEventCreateWithFlags(&start_event, cudaEventDisableTiming));
-    }
-    while (static_cast<int>(chunk_events.size()) < chunks)
-    {
-      cudaEvent_t event;
-      HANDLE_ERROR(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-      chunk_events.push_back(event);
-    }
-  }
-};
-
 template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT>
 __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restrict__ sampling, float dt,
                                       const int num_timesteps, const int num_rollouts,
@@ -1889,7 +1840,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                               const int num_rollouts, float lambda, float alpha, float* __restrict__ init_x_d,
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize,
-                              int* __restrict__ rollout_crash_status_d, bool record_phases, bool cooperative_output)
+                              int* __restrict__ rollout_crash_status_d, bool record_phases, bool cooperative_output, FlatCostScratch* workspace)
 {
   if (dimDynBlock.x == 0)
   {
@@ -1905,7 +1856,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   using CustomDynamics = CustomRolloutDynamics<DYN_T, SAMPLING_T>;
   const unsigned optimizations = gpuOptimizations();
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
-  const bool flat_cost = (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
+  const bool flat_cost = workspace != nullptr && (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
                          sampling->getNumDistributions() == 1 &&
                          dimCostBlock.x == static_cast<unsigned>(num_timesteps);
   // kTimePipeline: the custom dynamics run in time chunks on a high-priority side stream and write the
@@ -1952,11 +1903,9 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
   const auto launch_cost = [&]() {
     if (flat_cost)
     {
-      // Scratch, side stream and events of the fast paths. Static, so it is shared by every controller of
-      // these template arguments: only one may launch at a time (true for the planner's single optimizer).
-      static FlatCostScratch scratch;
+      auto& scratch = *workspace;
       scratch.reserve(num_rollouts, num_timesteps, time_pipelined ? DYN_T::STATE_DIM : 0,
-                      time_pipelined ? kTimePipelineChunks : 0);
+                      time_pipelined ? kTimePipelineChunks : 0, stream);
       const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
       const auto launch_flat = [&](auto kernel, int t_begin, int t_end) {
         dim3 block(128, 1, 1);

@@ -10,6 +10,7 @@
 CONTROLLER_TEMPLATE
 void CONTROLLER::deallocateCUDAMemory()
 {
+  rollout_workspace_.reset();
   cudaFreeNoThrow(initial_state_d_);
   cudaFreeNoThrow(vis_initial_state_d_);
   cudaFreeNoThrow(control_d_);

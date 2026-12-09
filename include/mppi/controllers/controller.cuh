@@ -1041,6 +1041,7 @@ protected:
   // so it can be the size*N for N nominal states
   // [actual, nominal]
   float* control_d_ = nullptr;           // Array of size DYN_T::CONTROL_DIM*NUM_TIMESTEPS*N
+  mppi::kernels::FlatCostScratch rollout_workspace_;
   float* output_d_ = nullptr;            // Array of size DYN_T::OUTPUT_DIM*NUM_ROLLOUTS*N
   float* trajectory_costs_d_ = nullptr;  // Array of size NUM_ROLLOUTS*N
   // float* control_noise_d_;            // Array of size DYN_T::CONTROL_DIM*NUM_TIMESTEPS*NUM_ROLLOUTS*N

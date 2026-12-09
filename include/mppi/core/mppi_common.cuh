@@ -9,6 +9,7 @@
 #include <mppi/core/rollout_safety_status.cuh>
 
 #include <mppi/core/gpu_optimizations.cuh>
+#include <mppi/core/rollout_workspace.cuh>
 
 namespace mppi
 {
@@ -284,7 +285,7 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize = true,
                               int* __restrict__ rollout_crash_status_d = nullptr, bool record_phases = false,
-                              bool cooperative_output = true);
+                              bool cooperative_output = true, FlatCostScratch* workspace = nullptr);
 
 template <class DYN_T, class COST_T, typename SAMPLING_T>
 void launchRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling,
