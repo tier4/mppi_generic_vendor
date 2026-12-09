@@ -202,8 +202,6 @@ __device__ void computeAndSaveCost(int num_rollouts, int num_timesteps, int glob
  *
  * @return
  */
-template <int BLOCKSIZE>
-__device__ void warpReduceAdd(volatile float* sdata, const int tid, const int stride = 1);
 
 /**
  * @brief conduct a sum of floats in array through a GPU reduction algorithm

@@ -1135,8 +1135,8 @@ __device__ void multiCostArrayReduction(float* running_cost, float* running_cost
                                         const int index, const int step, const bool catch_condition, const int stride)
 {
   int prev_size = start_size;
-  const bool block_power_of_2 = (prev_size & (prev_size - 1)) == 0;
-  const int stop_condition = (block_power_of_2) ? 32 : 0;
+  // All threads participate through the final add, including on independently scheduled GPUs.
+  const int stop_condition = 0;
   int size;
   int j;
 
@@ -1155,51 +1155,6 @@ __device__ void multiCostArrayReduction(float* running_cost, float* running_cost
     }
     __syncthreads();
     prev_size = size;
-  }
-  switch (size * 2)
-  {
-    case 64:
-      if (index < 32)
-      {
-        warpReduceAdd<64>(running_cost, index, stride);
-        warpReduceAdd<64>(running_cost_extra, index, stride);
-      }
-      break;
-    case 32:
-      if (index < 16)
-      {
-        warpReduceAdd<32>(running_cost, index, stride);
-        warpReduceAdd<32>(running_cost_extra, index, stride);
-      }
-      break;
-    case 16:
-      if (index < 8)
-      {
-        warpReduceAdd<16>(running_cost, index, stride);
-        warpReduceAdd<16>(running_cost_extra, index, stride);
-      }
-      break;
-    case 8:
-      if (index < 4)
-      {
-        warpReduceAdd<8>(running_cost, index, stride);
-        warpReduceAdd<8>(running_cost_extra, index, stride);
-      }
-      break;
-    case 4:
-      if (index < 2)
-      {
-        warpReduceAdd<4>(running_cost, index, stride);
-        warpReduceAdd<4>(running_cost_extra, index, stride);
-      }
-      break;
-    case 2:
-      if (index < 1)
-      {
-        warpReduceAdd<2>(running_cost, index, stride);
-        warpReduceAdd<2>(running_cost_extra, index, stride);
-      }
-      break;
   }
   __syncthreads();
 }
