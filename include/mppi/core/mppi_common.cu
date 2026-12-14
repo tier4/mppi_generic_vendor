@@ -1828,12 +1828,22 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
               << ") must be greater than or equal to cost block size x (" << dimCostBlock.x << ")" << std::endl;
     throw std::invalid_argument("Invalid MPPI rollout launch dimensions");
   }
+  using CustomDynamics = CustomRolloutDynamics<DYN_T, SAMPLING_T>;
   const unsigned optimizations = gpuOptimizations();
   // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
   const bool flat_cost = (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
                          sampling->getNumDistributions() == 1 &&
                          dimCostBlock.x == static_cast<unsigned>(num_timesteps);
   const auto launch_dynamics = [&]() {
+    if constexpr (CustomDynamics::available)
+    {
+      if ((optimizations & kRegisterDynamics) != 0 &&
+          CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, init_x_d, y_d, stream))
+      {
+        HANDLE_ERROR(cudaGetLastError());
+        return;
+      }
+    }
     // Round up to cover a partial final X tile; the kernel masks its global accesses.
     const int gridsize_x = math::int_ceil(num_rollouts, dimDynBlock.x);
     dim3 dimGrid(gridsize_x, 1, 1);

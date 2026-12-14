@@ -14,6 +14,20 @@ namespace mppi
 {
 namespace kernels
 {
+/**
+ * Customization point for the split rollout's dynamics phase (kRegisterDynamics). A model may
+ * specialize this for its sampler (available = true) and provide
+ *   static bool launch(DYN_T* dynamics, SAMPLING_T* sampling, float dt, int num_timesteps, int num_rollouts,
+ *                      const float* init_x_d, float* y_d, cudaStream_t stream);
+ * which rolls out every rollout and returns false to fall back to rolloutDynamicsKernel. It must write
+ * the same y_d and the same constrained controls as rolloutDynamicsKernel.
+ */
+template <class DYN_T, class SAMPLING_T>
+struct CustomRolloutDynamics
+{
+  static constexpr bool available = false;
+};
+
 /** Scalar statistics produced by the fused rollout cost-normalization/weight kernel. */
 struct CostWeightStats
 {
