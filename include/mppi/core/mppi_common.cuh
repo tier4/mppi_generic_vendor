@@ -8,6 +8,8 @@
 #include <mppi/utils/math_utils.h>
 #include <mppi/core/rollout_safety_status.cuh>
 
+#include <mppi/core/gpu_optimizations.cuh>
+
 namespace mppi
 {
 namespace kernels
