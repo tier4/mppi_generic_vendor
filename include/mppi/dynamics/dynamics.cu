@@ -122,15 +122,8 @@ __device__ void Dynamics<CLASS_T, PARAMS_T>::enforceConstraints(float* state, fl
   // parallelize setting the constraints with y dim
   for (i = p_index; i < CONTROL_DIM; i += step)
   {
-    if (fabsf(control[i]) < this->control_deadband_[i])
-    {
-      control[i] = this->zero_control_[i];
-    }
-    else
-    {
-      control[i] += this->control_deadband_[i] * -mppi::math::sign(control[i]);
-    }
-    control[i] = fminf(fmaxf(this->control_rngs_[i].x, control[i]), this->control_rngs_[i].y);
+    control[i] = constrainControl(control[i], this->control_deadband_[i], this->zero_control_[i],
+                                  this->control_rngs_[i]);
   }
 }
 

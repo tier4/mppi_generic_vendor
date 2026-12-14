@@ -8,10 +8,26 @@
 #include <mppi/utils/math_utils.h>
 #include <mppi/core/rollout_safety_status.cuh>
 
+#include <mppi/core/gpu_optimizations.cuh>
+
 namespace mppi
 {
 namespace kernels
 {
+/**
+ * Customization point for the split rollout's dynamics phase (kRegisterDynamics). A model may
+ * specialize this for its sampler (available = true) and provide
+ *   static bool launch(DYN_T* dynamics, SAMPLING_T* sampling, float dt, int num_timesteps, int num_rollouts,
+ *                      const float* init_x_d, float* y_d, cudaStream_t stream);
+ * which rolls out every rollout and returns false to fall back to rolloutDynamicsKernel. It must write
+ * the same y_d and the same constrained controls as rolloutDynamicsKernel.
+ */
+template <class DYN_T, class SAMPLING_T>
+struct CustomRolloutDynamics
+{
+  static constexpr bool available = false;
+};
+
 /** Scalar statistics produced by the fused rollout cost-normalization/weight kernel. */
 struct CostWeightStats
 {
@@ -60,7 +76,7 @@ __global__ void rolloutKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restri
                               float* __restrict__ trajectory_costs_d,
                               int* __restrict__ rollout_crash_status_d);
 
-template <class DYN_T, class SAMPLING_T>
+template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT = true>
 __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restrict__ sampling, float dt,
                                       const int num_timesteps, const int num_rollouts,
                                       const float* __restrict__ init_x_d, float* __restrict__ y_d);
@@ -246,13 +262,15 @@ __device__ void rolloutWeightReductionAndSaveControl(int thread_idx, int block_i
 /**
  * Launch Kernel Methods
  **/
+/** Enable record_phases for optimizer iterations, leaving kernel-selection trials uninstrumented. */
 template <class DYN_T, class COST_T, typename SAMPLING_T, bool COALESCE = true>
 void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__ costs,
                               SAMPLING_T* __restrict__ sampling, float dt, const int num_timesteps,
                               const int num_rollouts, float lambda, float alpha, float* __restrict__ init_x_d,
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize = true,
-                              int* __restrict__ rollout_crash_status_d = nullptr);
+                              int* __restrict__ rollout_crash_status_d = nullptr, bool record_phases = false,
+                              bool cooperative_output = true);
 
 template <class DYN_T, class COST_T, typename SAMPLING_T>
 void launchRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling,
