@@ -3,6 +3,7 @@
 #include <mppi/utils/gpu_err_chk.cuh>
 #include <mppi/utils/math_utils.h>
 #include <mppi/utils/cuda_math_utils.cuh>
+#include <mppi/utils/nvtx.cuh>
 
 #include <cfloat>
 #include <type_traits>
@@ -35,6 +36,38 @@ namespace kernels
 {
 namespace detail
 {
+/**
+ * Copy a shared [distribution][rollout][component] tile to the current global timestep.
+ * All X/Y workers of each Z distribution participate. The caller must publish the tile
+ * before this copy and synchronize the whole block before reusing shared output storage.
+ * The final X tile may be partial; all workers participate, but only valid rollouts are stored.
+ */
+template <int OUTPUT_DIM>
+__device__ __forceinline__ void storeRolloutOutputs(float* __restrict__ outputs,
+                                                    const float* __restrict__ shared_outputs, const int num_rollouts,
+                                                    const int num_timesteps, const int timestep)
+{
+  static_assert(OUTPUT_DIM > 0, "Rollout outputs must have at least one component");
+  const int worker = threadIdx.y * blockDim.x + threadIdx.x;
+  const int workers = blockDim.x * blockDim.y;
+  const int tile_size = blockDim.x * OUTPUT_DIM;
+  const int tile_first_rollout = blockIdx.x * blockDim.x;
+  const int first_rollout = threadIdx.z * num_rollouts + tile_first_rollout;
+  const float* tile = shared_outputs + threadIdx.z * tile_size;
+  float* destination = outputs + (first_rollout * num_timesteps + timestep) * OUTPUT_DIM;
+  // Adjacent lanes copy adjacent components, rather than the same component of
+  // distant trajectories. Scalar copies also support odd dimensions and unaligned rows.
+  for (int i = worker; i < tile_size; i += workers)
+  {
+    const int rollout = i / OUTPUT_DIM;
+    const int component = i % OUTPUT_DIM;
+    if (tile_first_rollout + rollout < num_rollouts)
+    {
+      destination[rollout * num_timesteps * OUTPUT_DIM + component] = tile[i];
+    }
+  }
+}
+
 template <class COST_T>
 __device__ __forceinline__ void initializeCostObject(
     const COST_T* costs, float* y, float* u, float* theta_c, float dt, std::true_type)
@@ -336,7 +369,159 @@ __global__ void rolloutCostKernel(const COST_T* __restrict__ costs, SAMPLING_T* 
   }
 }
 
-template <class DYN_T, class SAMPLING_T>
+/**
+ * Flat cost rollout (kFlatCost): one thread per (rollout, timestep), blockDim.x consecutive pairs per
+ * block, so warps are full and no block waits for its slowest timestep. Thread i evaluates rollout
+ * i / num_timesteps at timestep i % num_timesteps with exactly what rolloutCostKernel's thread for that
+ * timestep evaluates (same cost object, same shared parameter copies, same expressions) and stores the
+ * step's running cost and crash flags at rollout * num_timesteps + t. rolloutCostFlatReduceKernel then
+ * replays rolloutCostKernel's sum, so trajectory costs and crash status are bitwise identical.
+ * Requires one distribution, blockDim.y = 1.
+ *
+ * dense_terminal (kDenseTerminalCost): num_rollouts extra threads after the step threads each evaluate
+ * one rollout's terminal cost, so it no longer diverges the warps of the last timesteps. Each thread
+ * loads its outputs before the block copies the cost parameters, so the loads are in flight during the
+ * copy. __launch_bounds__ lifts the package-wide --maxrregcount=64 (the cost spilled at 64) to 80
+ * registers; shared memory already limits the kernel to six 128-thread blocks per SM, so the extra
+ * registers cost no occupancy.
+ */
+template <class COST_T, class SAMPLING_T>
+__global__ void __launch_bounds__(256, 3)
+    rolloutCostFlatKernel(const COST_T* __restrict__ costs, SAMPLING_T* __restrict__ sampling, float dt,
+                          const int num_timesteps, const int num_rollouts, float lambda, float alpha,
+                          const float* __restrict__ y_d, float* __restrict__ step_cost_d,
+                          int* __restrict__ step_status_d, float* __restrict__ terminal_cost_d,
+                          const bool dense_terminal)
+{
+  constexpr int W = COST_T::OUTPUT_DIM;
+  const int size_of_theta_c_bytes = calcClassSharedMemSize(costs, blockDim);
+  extern __shared__ float entire_buffer[];
+  float* y_shared = entire_buffer;
+  float* u_shared = &y_shared[math::nearest_multiple_4(blockDim.x * COST_T::OUTPUT_DIM)];
+  float* running_cost_shared = &u_shared[math::nearest_multiple_4(blockDim.x * COST_T::CONTROL_DIM)];
+  int* crash_status_shared = (int*)&running_cost_shared[math::nearest_multiple_4(blockDim.x)];
+  float* theta_c = (float*)&crash_status_shared[math::nearest_multiple_4(blockDim.x)];
+  float* theta_d = &theta_c[size_of_theta_c_bytes / sizeof(float)];
+
+  const long long local = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const long long step_threads = static_cast<long long>(num_rollouts) * num_timesteps;
+  const bool terminal_thread = dense_terminal && local >= step_threads && local < step_threads + num_rollouts;
+  const bool active = local < step_threads || terminal_thread;
+  const int rollout =
+      !active ? 0 : terminal_thread ? static_cast<int>(local - step_threads) : static_cast<int>(local / num_timesteps);
+  const int t = !active ? 0 : terminal_thread ? num_timesteps - 1 : static_cast<int>(local % num_timesteps);
+  const long long idx = static_cast<long long>(rollout) * num_timesteps + t;
+  float stored[W];
+  if (active)
+  {
+#pragma unroll
+    for (int k = 0; k < W; ++k)
+    {
+      stored[k] = y_d[idx * W + k];
+    }
+  }
+  float* y = &y_shared[threadIdx.x * COST_T::OUTPUT_DIM];
+  float* u = &u_shared[threadIdx.x * COST_T::CONTROL_DIM];
+  int* crash_status = &crash_status_shared[threadIdx.x];
+  crash_status[0] = 0;
+
+  using ReadOnlyCost = std::integral_constant<bool, COST_T::COST_OBJECT_READ_ONLY>;
+  detail::initializeCostObject(costs, y, u, theta_c, dt, ReadOnlyCost{});
+  sampling->initializeDistributions(y, 0.0f, dt, theta_d);
+  __syncthreads();
+  if (active)
+  {
+#pragma unroll
+    for (int k = 0; k < W; ++k)
+    {
+      y[k] = stored[k];
+    }
+    if (!terminal_thread)
+    {
+      sampling->readControlSample(rollout, t, 0, u, theta_d, 1, 0, y);
+    }
+  }
+  __syncthreads();
+  if (terminal_thread)
+  {
+    terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
+  }
+  else if (active)
+  {
+    float running_cost = 0.0f;
+    running_cost += detail::computeRunningCost(costs, y, u, t, theta_c, crash_status, ReadOnlyCost{}) +
+                    sampling->computeLikelihoodRatioCost(u, theta_d, rollout, t, 0, lambda, alpha);
+    step_cost_d[idx] = running_cost;
+    step_status_d[idx] = crash_status[0];
+    if (!dense_terminal && t == num_timesteps - 1)
+    {
+      terminal_cost_d[rollout] = detail::terminalCost(costs, y, theta_c, ReadOnlyCost{});
+    }
+  }
+}
+
+/**
+ * Sums each rollout's step costs of rolloutCostFlatKernel with costArrayReduction (one block of
+ * num_timesteps threads per rollout: the tree and order of rolloutCostKernel), merges its crash flags
+ * in timestep order and saves its trajectory cost as computeAndSaveCost does.
+ */
+__global__ void rolloutCostFlatReduceKernel(const int num_timesteps, const int num_rollouts,
+                                            const float* __restrict__ step_cost_d,
+                                            const int* __restrict__ step_status_d,
+                                            const float* __restrict__ terminal_cost_d,
+                                            float* __restrict__ trajectory_costs_d,
+                                            int* __restrict__ rollout_crash_status_d)
+{
+  extern __shared__ float running_cost[];
+  const int rollout = blockIdx.x;
+  const long long base = static_cast<long long>(rollout) * num_timesteps;
+  running_cost[threadIdx.x] = step_cost_d[base + threadIdx.x];
+  __syncthreads();
+  costArrayReduction(running_cost, blockDim.x, threadIdx.x, blockDim.x, threadIdx.x == blockDim.x - 1);
+  __syncthreads();
+  if (threadIdx.x != 0)
+  {
+    return;
+  }
+  int rollout_crashed = 0;
+  for (int t = 0; t < num_timesteps; ++t)
+  {
+    rollout_crashed = mppi::safety::merge(rollout_crashed, step_status_d[base + t]);
+  }
+  trajectory_costs_d[rollout] = running_cost[0] / (num_timesteps) + terminal_cost_d[rollout] / (num_timesteps);
+  if (rollout_crash_status_d != nullptr)
+  {
+    rollout_crash_status_d[rollout] = rollout_crashed;
+  }
+}
+
+/** Device scratch of the flat cost path; grows on demand. */
+struct FlatCostScratch
+{
+  float* step_cost_d = nullptr;
+  int* step_status_d = nullptr;
+  float* terminal_cost_d = nullptr;
+  long long steps = 0;
+  int rollouts = 0;
+
+  void reserve(int num_rollouts, int num_timesteps)
+  {
+    const long long total = static_cast<long long>(num_rollouts) * num_timesteps;
+    if (total > steps || num_rollouts > rollouts)
+    {
+      HANDLE_ERROR(cudaFree(step_cost_d));
+      HANDLE_ERROR(cudaFree(step_status_d));
+      HANDLE_ERROR(cudaFree(terminal_cost_d));
+      HANDLE_ERROR(cudaMalloc(&step_cost_d, sizeof(float) * total));
+      HANDLE_ERROR(cudaMalloc(&step_status_d, sizeof(int) * total));
+      HANDLE_ERROR(cudaMalloc(&terminal_cost_d, sizeof(float) * num_rollouts));
+      steps = total;
+      rollouts = num_rollouts;
+    }
+  }
+};
+
+template <class DYN_T, class SAMPLING_T, bool COOPERATIVE_OUTPUT>
 __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* __restrict__ sampling, float dt,
                                       const int num_timesteps, const int num_rollouts,
                                       const float* __restrict__ init_x_d, float* __restrict__ y_d)
@@ -375,9 +560,12 @@ __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* 
   float* u = &u_shared[shared_idx * DYN_T::CONTROL_DIM];
   float* y = &y_shared[shared_idx * DYN_T::OUTPUT_DIM];
 
-  // Load global array to shared array
-  loadGlobalToShared<DYN_T::STATE_DIM, DYN_T::CONTROL_DIM>(num_rollouts, blockDim.y, global_idx, thread_idy, thread_idz,
-                                                           init_x_d, x, xdot, u);
+  // Every rollout in a distribution shares the same initial state. Initialize private
+  // scratch for padded X workers too: they must participate in collective dynamics calls.
+  const bool active_rollout = global_idx < num_rollouts;
+  const int initial_idx = min(global_idx, num_rollouts - 1);
+  loadGlobalToShared<DYN_T::STATE_DIM, DYN_T::CONTROL_DIM>(num_rollouts, blockDim.y, initial_idx, thread_idy,
+                                                           thread_idz, init_x_d, x, xdot, u);
   __syncthreads();
 
   /*<----Start of simulation loop-----> */
@@ -389,28 +577,45 @@ __global__ void rolloutDynamicsKernel(DYN_T* __restrict__ dynamics, SAMPLING_T* 
   for (int t = 0; t < num_timesteps; t++)
   {
     // Load noise trajectories scaled by the exploration factor
-    sampling->readControlSample(global_idx, t, distribution_idx, u, theta_d_shared, blockDim.y, thread_idy, y);
+    if (active_rollout)
+    {
+      sampling->readControlSample(global_idx, t, distribution_idx, u, theta_d_shared, blockDim.y, thread_idy, y);
+    }
     // Publish every sampled component before any Y worker clamps the shared control.
     __syncthreads();
 
-    // applies constraints as defined in dynamics.cuh see specific dynamics class for what happens here
-    // usually just control clamping
+    // Constraints and step may contain block barriers, so padded workers also call them.
     dynamics->enforceConstraints(x, u);
     // Publish all constrained components before vector copies and dynamics read u.
     __syncthreads();
-    // Copy control constraints back to global memory
-    sampling->writeControlSample(global_idx, t, distribution_idx, u, theta_d_shared, blockDim.y, thread_idy, y);
+    // Copy control constraints back to global memory only for valid samples.
+    if (active_rollout)
+    {
+      sampling->writeControlSample(global_idx, t, distribution_idx, u, theta_d_shared, blockDim.y, thread_idy, y);
+    }
 
     // Increment states
     dynamics->step(x, x_next, xdot, u, y, theta_s_shared, t, dt);
-    // Publish all shared outputs before the Y workers cooperatively read them below.
+    // Publish all shared outputs before the X/Y workers cooperatively read them below.
     __syncthreads();
     x_temp = x;
     x = x_next;
     x_next = x_temp;
-    // Copy state to global memory
-    int sample_time_offset = (num_rollouts * thread_idz + global_idx) * num_timesteps + t;
-    mp1::loadArrayParallel<DYN_T::OUTPUT_DIM>(y_d, sample_time_offset * DYN_T::OUTPUT_DIM, y, 0);
+    // Keep the consumer's [distribution][rollout][time][component] layout unchanged.
+    if (!COOPERATIVE_OUTPUT || DYN_T::OUTPUT_DIM % 2 == 0)
+    {
+      // The false specialization supplies the comparison baseline. Also retain this
+      // vectorized path for even-sized outputs, not yet profiled for other vendor models.
+      if (active_rollout)
+      {
+        const int sample_time_offset = (num_rollouts * thread_idz + global_idx) * num_timesteps + t;
+        mp1::loadArrayParallel<DYN_T::OUTPUT_DIM>(y_d, sample_time_offset * DYN_T::OUTPUT_DIM, y, 0);
+      }
+    }
+    else
+    {
+      detail::storeRolloutOutputs<DYN_T::OUTPUT_DIM>(y_d, y_shared, num_rollouts, num_timesteps, t);
+    }
     // Finish every read of y before a worker can reuse shared storage in the next step.
     __syncthreads();
   }
@@ -1610,12 +1815,11 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
                               const int num_rollouts, float lambda, float alpha, float* __restrict__ init_x_d,
                               float* __restrict__ y_d, float* __restrict__ trajectory_costs, dim3 dimDynBlock,
                               dim3 dimCostBlock, cudaStream_t stream, bool synchronize,
-                              int* __restrict__ rollout_crash_status_d)
+                              int* __restrict__ rollout_crash_status_d, bool record_phases, bool cooperative_output)
 {
-  if (dimDynBlock.x == 0 || num_rollouts % dimDynBlock.x != 0)
+  if (dimDynBlock.x == 0)
   {
-    std::cerr << __FILE__ << " (" << __LINE__ << "): num_rollouts (" << num_rollouts
-              << ") must be evenly divided by dynamics block size x (" << dimDynBlock.x << ")" << std::endl;
+    std::cerr << __FILE__ << " (" << __LINE__ << "): dynamics block size x must be positive" << std::endl;
     throw std::invalid_argument("Invalid MPPI rollout launch dimensions");
   }
   if (num_timesteps < dimCostBlock.x)
@@ -1624,22 +1828,95 @@ void launchSplitRolloutKernel(DYN_T* __restrict__ dynamics, COST_T* __restrict__
               << ") must be greater than or equal to cost block size x (" << dimCostBlock.x << ")" << std::endl;
     throw std::invalid_argument("Invalid MPPI rollout launch dimensions");
   }
-  // Run Dynamics
-  const int gridsize_x = math::int_ceil(num_rollouts, dimDynBlock.x);
-  dim3 dimGrid(gridsize_x, 1, 1);
-  unsigned dynamics_shared_size = calcRolloutDynamicsKernelSharedMemSize(dynamics, sampling, dimDynBlock);
-  HANDLE_ERROR(cudaFuncSetAttribute(rolloutDynamicsKernel<DYN_T, SAMPLING_T>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, dynamics_shared_size));
-  rolloutDynamicsKernel<DYN_T, SAMPLING_T><<<dimGrid, dimDynBlock, dynamics_shared_size, stream>>>(
-      dynamics->model_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, init_x_d, y_d);
-  HANDLE_ERROR(cudaGetLastError());
-  // Run Costs
-  dim3 dimCostGrid(num_rollouts, 1, 1);
-  unsigned cost_shared_size = calcRolloutCostKernelSharedMemSize(costs, sampling, dimCostBlock);
-  rolloutCostKernel<COST_T, SAMPLING_T, COALESCE><<<dimCostGrid, dimCostBlock, cost_shared_size, stream>>>(
-      costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
-      trajectory_costs, rollout_crash_status_d);
-  HANDLE_ERROR(cudaGetLastError());
+  using CustomDynamics = CustomRolloutDynamics<DYN_T, SAMPLING_T>;
+  const unsigned optimizations = gpuOptimizations();
+  // kFlatCost: one distribution and one cost block thread per timestep, as rolloutCostFlatKernel replays.
+  const bool flat_cost = (optimizations & kFlatCost) != 0 && dimCostBlock.y == 1 && dimCostBlock.z == 1 &&
+                         sampling->getNumDistributions() == 1 &&
+                         dimCostBlock.x == static_cast<unsigned>(num_timesteps);
+  const auto launch_dynamics = [&]() {
+    if constexpr (CustomDynamics::available)
+    {
+      if ((optimizations & kRegisterDynamics) != 0 &&
+          CustomDynamics::launch(dynamics, sampling, dt, num_timesteps, num_rollouts, init_x_d, y_d, stream))
+      {
+        HANDLE_ERROR(cudaGetLastError());
+        return;
+      }
+    }
+    // Round up to cover a partial final X tile; the kernel masks its global accesses.
+    const int gridsize_x = math::int_ceil(num_rollouts, dimDynBlock.x);
+    dim3 dimGrid(gridsize_x, 1, 1);
+    unsigned dynamics_shared_size = calcRolloutDynamicsKernelSharedMemSize(dynamics, sampling, dimDynBlock);
+    // Select a specialization on the host: no runtime branch in the timestep loop.
+    if (cooperative_output)
+    {
+      HANDLE_ERROR(cudaFuncSetAttribute(rolloutDynamicsKernel<DYN_T, SAMPLING_T, true>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, dynamics_shared_size));
+      rolloutDynamicsKernel<DYN_T, SAMPLING_T, true><<<dimGrid, dimDynBlock, dynamics_shared_size, stream>>>(
+          dynamics->model_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, init_x_d, y_d);
+    }
+    else
+    {
+      HANDLE_ERROR(cudaFuncSetAttribute(rolloutDynamicsKernel<DYN_T, SAMPLING_T, false>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, dynamics_shared_size));
+      rolloutDynamicsKernel<DYN_T, SAMPLING_T, false><<<dimGrid, dimDynBlock, dynamics_shared_size, stream>>>(
+          dynamics->model_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, init_x_d, y_d);
+    }
+    HANDLE_ERROR(cudaGetLastError());
+  };
+  const auto launch_cost = [&]() {
+    if (flat_cost)
+    {
+      // Static, so it is shared by every controller of these template arguments: only one may launch at
+      // a time (true for the planner's single optimizer).
+      static FlatCostScratch scratch;
+      scratch.reserve(num_rollouts, num_timesteps);
+      const bool dense_terminal = (optimizations & kDenseTerminalCost) != 0;
+      dim3 block(128, 1, 1);
+      const unsigned shared = calcRolloutCostKernelSharedMemSize(costs, sampling, block);
+      const long long threads =
+          static_cast<long long>(num_rollouts) * num_timesteps + (dense_terminal ? num_rollouts : 0);
+      HANDLE_ERROR(cudaFuncSetAttribute(rolloutCostFlatKernel<COST_T, SAMPLING_T>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+      rolloutCostFlatKernel<COST_T, SAMPLING_T>
+          <<<static_cast<unsigned>((threads + block.x - 1) / block.x), block, shared, stream>>>(
+              costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d,
+              scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d, dense_terminal);
+      HANDLE_ERROR(cudaGetLastError());
+      rolloutCostFlatReduceKernel<<<num_rollouts, num_timesteps, sizeof(float) * num_timesteps, stream>>>(
+          num_timesteps, num_rollouts, scratch.step_cost_d, scratch.step_status_d, scratch.terminal_cost_d,
+          trajectory_costs, rollout_crash_status_d);
+      HANDLE_ERROR(cudaGetLastError());
+      return;
+    }
+    dim3 dimCostGrid(num_rollouts, 1, 1);
+    unsigned cost_shared_size = calcRolloutCostKernelSharedMemSize(costs, sampling, dimCostBlock);
+    rolloutCostKernel<COST_T, SAMPLING_T, COALESCE><<<dimCostGrid, dimCostBlock, cost_shared_size, stream>>>(
+        costs->cost_d_, sampling->sampling_d_, dt, num_timesteps, num_rollouts, lambda, alpha, y_d, trajectory_costs,
+        rollout_crash_status_d);
+    HANDLE_ERROR(cudaGetLastError());
+  };
+  // Nested ranges use the launch stream and end before the optional completion wait. Keeping
+  // them opt-in also excludes startup kernel-selection trials from optimizer iteration counts.
+  if (record_phases)
+  {
+    {
+      mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_dynamics", mppi::instrumentation::NvtxColor::ROLLOUT,
+                                                   stream);
+      launch_dynamics();
+    }
+    {
+      mppi::instrumentation::ScopedNvtxRange range("MPPI/rollout_cost", mppi::instrumentation::NvtxColor::ROLLOUT,
+                                                   stream);
+      launch_cost();
+    }
+  }
+  else
+  {
+    launch_dynamics();
+    launch_cost();
+  }
   if (synchronize)
   {
     HANDLE_ERROR(cudaStreamSynchronize(stream));
@@ -1792,7 +2069,8 @@ void launchMinMaxWeightKernel(int num_rollouts, int blocksize_x, float* trajecto
   {
     // The legacy transform default is only 64 threads because it launches many blocks. This
     // fused global reduction uses one block, so expose enough warps to hide the array-scan latency.
-    requested_threads = requested_threads < 256 ? 256 : requested_threads;
+    const int min_threads = (gpuOptimizations() & kWideMinMaxWeight) != 0 ? 1024 : 256;
+    requested_threads = requested_threads < min_threads ? min_threads : requested_threads;
   }
   if (requested_threads < 32)
   {
